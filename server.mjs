@@ -216,19 +216,33 @@ async function askChat(base, state, query, index) {
 }
 
 // 两种协议自动区分：GET /models 回 {data:[…]} 是 OpenAI 兼容，回 {models:[…]} 是 d3。
+// 地址允许写 http://host:4101 或 http://host:4102/v1，缺 /v1 时自动补一次。
 async function llmKind(base) {
-  const r = await fetch(base + "/models", { signal: AbortSignal.timeout(15000) })
-  const j = await r.json()
-  return Array.isArray(j && j.models) ? "d3" : "openai"
+  for (const b of [base, base + "/v1"]) {
+    let j
+    try {
+      const r = await fetch(b + "/models", { signal: AbortSignal.timeout(15000) })
+      if (!r.ok) continue
+      j = await r.json()
+    } catch {
+      continue
+    }
+    if (Array.isArray(j && j.models)) return { base: b, kind: "d3" }
+    if (Array.isArray(j && j.data)) return { base: b, kind: "openai" }
+  }
+  throw new Error("策略模型 " + base + " 没有 OpenAI 兼容的 /models，也不是 d3")
 }
 
 async function askModel(state, query, index) {
   const l = state.llm || {}
-  const base = String(l.url || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "")
-  if (!base) return null
-  const kind = await llmKind(base)
-  const out = kind === "d3" ? await askD3(base, query, index) : await askChat(base, state, query, index)
-  state.lastLlm = { at: Date.now(), query, kind, name: out.name, keys: out.keys, model: out.model }
+  const url = String(l.url || "").trim().replace(/\/+$/, "").replace(/\/(chat\/completions|systemone)$/, "")
+  if (!url) return null
+  const probe = await llmKind(url)
+  const out =
+    probe.kind === "d3"
+      ? await askD3(probe.base, query, index)
+      : await askChat(probe.base, state, query, index)
+  state.lastLlm = { at: Date.now(), query, kind: probe.kind, name: out.name, keys: out.keys, model: out.model }
   return out
 }
 
@@ -265,7 +279,10 @@ async function resolveModel(state, query, providers) {
       state.lastLlm = { at: Date.now(), query: q, error: String((e && e.message) || e) }
     }
   }
-  return { q, name: "", keys: named, id: groupId(named[0] || normKey(q)) }
+  // 没配策略模型、或它调用失败：退回名称匹配，但同样过护栏 ——
+  // 否则只输 "glm" 会把 5.4 / 5.3 / 5.2 混成一组。
+  const keys = mergeKeys(q, [], named)
+  return { q, name: "", keys, id: groupId(keys.find((k) => named.includes(k)) || keys[0] || named[0] || normKey(q)) }
 }
 
 // ---- 组维护（需求②③④） ---------------------------------------------------
@@ -726,8 +743,7 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
     <input type="text" id="lmodel" value="${esc(l.model || "")}" placeholder="${t("模型名（d3 不用填）", "model (d3 needs none)")}" style="min-width:13em">
     <input type="password" id="lkey" value="${esc(l.key || "")}" placeholder="${t("密钥（可选）", "key (optional)")}" style="min-width:10em">
     <button class="act pri" id="lsave">${t("保存", "save")}</button>
-  </div>
-  <p class="mut sm" style="margin:.6em 0 0">${ll ? (ll.error ? t("上次调用失败：", "last call failed: ") + esc(ll.error) : t("上次 ", "last ") + new Date(ll.at).toLocaleString() + ` · ${esc(ll.kind || "")} ${esc(ll.model || "")} · ${esc(ll.query || "")} → ${ll.keys && ll.keys.length ? ll.keys.map(esc).join(" + ") : t("没归并出结果，已退回名称匹配", "no merge, fell back to name matching")}`) : t("还没调用过", "never called")}</p>
+  </div>  <p class="mut sm" style="margin:.6em 0 0">${ll ? (ll.error ? t("上次调用失败：", "last call failed: ") + esc(ll.error) : t("上次 ", "last ") + new Date(ll.at).toLocaleString() + ` · ${esc(ll.kind || "")} ${esc(ll.model || "")} · ${esc(ll.query || "")} → ${ll.keys && ll.keys.length ? ll.keys.map(esc).join(" + ") : t("没归并出结果，已退回名称匹配", "no merge, fell back to name matching")}`) : t("还没调用过", "never called")}</p>
 </div>
 
 <div class="card">
