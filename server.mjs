@@ -752,7 +752,7 @@ function pageHTML(d, q) {
       ${excluded.length ? `<span class="pill warn">${t("排除 " + excluded.length, excluded.length + " excluded")}</span>` : ""}
     </div>
     <div class="gactions">
-      <a class="act" href="open">${t("打开 magpie", "open magpie")}</a>
+      <a class="act" href="open" data-busy="${t("正在打开 magpie…", "opening magpie…")}">${t("打开 magpie", "open magpie")}</a>
       <button class="act danger" data-del="${esc(f.id)}" data-name="${esc(f.name)}">${t("删除", "delete")}</button>
     </div>
   </div>
@@ -880,7 +880,7 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
   <p class="lead">${t("每个组可以单独排除供应商：这个模型在不同供应商里要排查掉的不一样。排除只影响这个组，不会关闭供应商。", "Each group excludes providers on its own: what to skip differs per model. Excluding only affects this group; the provider itself stays on.")}</p>
   <div class="stack">${groupCards}</div>
   <div class="foot">
-    <a class="act" href="sync">${t("立即同步", "sync now")}</a>
+    <a class="act" href="sync" data-busy="${t("正在同步组，可能还要问策略模型…", "syncing groups, may ask the strategy model…")}">${t("立即同步", "sync now")}</a>
     <span class="mut sm">${s ? t("上次 " + when(s.at) + " · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), "last " + when(s.at) + " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
   </div>
 </section>
@@ -908,7 +908,7 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
   </div>
   <div class="foot">
     <label class="mut sm"><input type="checkbox" id="bon"${b.on ? " checked" : ""}> ${t("定时同步", "on a timer")}</label>
-    <a class="act" href="bili/sync">${t("立即同步一次", "sync once")}</a>
+    <a class="act" href="bili/sync" data-busy="${t("正在同步到 bili…", "syncing to bili…")}">${t("立即同步一次", "sync once")}</a>
     <span class="mut sm">${lb ? t("上次 " + when(lb.at) + " · " + lb.models + " 个模型 (+" + lb.added + " / -" + lb.removed + ")", "last " + when(lb.at) + " · " + lb.models + " models (+" + lb.added + " / -" + lb.removed + ")") : t("还没同步过", "never synced")}</span>
   </div>
 </section>
@@ -938,10 +938,15 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
 <script>
 // 沙盒 frame 只有 allow-scripts：没有 allow-forms（表单提交会被拦），也不能 fetch。
 // 所以动作一律是导航到服务的 GET 路径，服务改完状态 303 跳回首页。
+let slow = 0
 const busy = (text) => {
   const b = document.getElementById("busy")
-  document.getElementById("busytext").textContent = text || "处理中…"
+  const el = document.getElementById("busytext")
+  el.textContent = text || "处理中…"
   b.classList.add("on")
+  // 慢请求一直转圈也让人心里没底，过一会儿说明一下还在跑。
+  clearTimeout(slow)
+  slow = setTimeout(() => { el.textContent = el.textContent + "（还在处理，别关页面）" }, 15000)
 }
 const go = (u, text) => { busy(text); location.href = u }
 // 任何链接/按钮点下去立刻给反馈：慢操作（问策略模型）也不会像没反应。
@@ -949,7 +954,7 @@ document.addEventListener("click", (e) => {
   const a = e.target.closest("a.act")
   if (!a || a.getAttribute("href") === null) return
   e.preventDefault()
-  go(a.getAttribute("href"))
+  go(a.getAttribute("href"), a.getAttribute("data-busy") || undefined)
 })
 const add = document.getElementById("add")
 if (add) add.onclick = () => {
