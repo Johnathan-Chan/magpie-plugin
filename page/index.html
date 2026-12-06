@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Auto Group</title>
+  <!-- 页面 CSP 是 connect-src 'none'：这里只能跳转，不能探测。真正的 UI 由 service 吐出。 -->
+  <meta http-equiv="refresh" content="6;url=about:blank" />
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; display: grid; place-items: center; min-height: 60vh;
+      font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; }
+    .box { text-align: center; max-width: 26em; padding: 1.5em; }
+    .bar { height: 3px; background: color-mix(in oklab, currentColor 18%, transparent);
+      border-radius: 2px; overflow: hidden; margin-top: 1em; }
+    .bar i { display: block; height: 100%; width: 18%; background: currentColor;
+      transition: width .3s ease; }
+    .msg { opacity: .7; }
+    .bad { color: #d33; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <b>自动路由组</b>
+    <p class="msg" id="msg">正在连接 magpie 宿主桥接…</p>
+    <div class="bar"><i id="bar"></i></div>
+  </div>
+  <script>
+    // 带路页：优先用 magpie 反代的 service 地址（页面留在 magpie 源、由 magpie 的 key 保护），
+    // 桌面窗口没有 service 时回退 127.0.0.1:<port>。不探测服务：CSP 不允许。
+    (async () => {
+      const DEFAULT_PORT = 3479
+      const bar = document.getElementById("bar")
+      const msg = document.getElementById("msg")
+      const say = (t, bad) => { if (msg) { msg.textContent = t; msg.classList.toggle("bad", !!bad) } }
+      const setBar = (p) => { if (bar) bar.style.width = p + "%" }
+      setBar(20)
+      const creep = setInterval(() => setBar(Math.min(40, (parseFloat(bar && bar.style.width) || 20) + 3)), 300)
+
+      let lang = String(navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en"
+      let theme = ""
+      let port = DEFAULT_PORT
+      let service = ""
+      try {
+        const cur = await (window.magpie && window.magpie.ready)
+        if (cur) {
+          if (typeof cur.lang === "string" && cur.lang) lang = cur.lang.toLowerCase().startsWith("zh") ? "zh" : "en"
+          if (typeof cur.dark === "boolean") theme = cur.dark ? "dark" : "light"
+        }
+      } catch (e) { /* 桥接失败也要能回退 */ }
+      try {
+        const opts = await (window.magpie && window.magpie.options && window.magpie.options.get && window.magpie.options.get())
+        const n = Number(opts && opts.port)
+        if (Number.isInteger(n) && n > 0 && n < 65536) port = n
+      } catch (e) { /* 用默认口 */ }
+      try {
+        const s = window.magpie && window.magpie.service
+        if (typeof s === "string" && /^https?:\/\//.test(s)) service = s
+      } catch (e) { /* 桌面 */ }
+
+      clearInterval(creep)
+      setBar(75)
+      say(service ? "已定位配置页，正在跳转…" : "正在打开本机配置页…")
+      let target = service || ("http://127.0.0.1:" + port + "/")
+      try {
+        const u = new URL(target, location.href)
+        u.searchParams.set("lang", lang)
+        if (theme) u.searchParams.set("theme", theme)
+        target = u.href
+      } catch (e) { /* 保持原样 */ }
+      const go = document.querySelector('meta[http-equiv="refresh"]')
+      if (go) go.setAttribute("content", "0;url=" + target)
+      setTimeout(() => { try { location.replace(target) } catch (e) {} }, 300)
+    })()
+  </script>
+</body>
+</html>

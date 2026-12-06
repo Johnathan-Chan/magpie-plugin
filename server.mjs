@@ -1,0 +1,607 @@
+// 自动路由组插件：页面服务 + 后台维护。
+//
+// 三个约束决定了这里的写法（0.1.4798 实测）：
+// 1. magpie 的插件页 CSP 是 connect-src 'none'，页面自己发不出任何请求 →
+//    page/ 只做带路页，真正的 UI 由这个 service 吐；数据直接内联进 HTML，
+//    页面里没有一处 fetch。
+// 2. 沙盒 frame（sandbox allow-scripts）没有 allow-forms，表单提交会被拦 →
+//    所有操作都是 GET 链接 + 整页刷新，不用 POST 表单也不用 fetch。
+// 3. SetOptions/SetPageOptions 无条件重启 Bun host，而本 service 就在 host 里 →
+//    插件状态只写自己的 state.json，绝不写 magpie 的 options。
+import { createServer } from "node:http"
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
+import path from "node:path"
+import os from "node:os"
+import { groupByModel, groupId, matchModel } from "./lib.js"
+
+const VERSION = "0.1.0"
+const PLUGIN = "magpie-auto-group"
+const ROUTING = PLUGIN + "/unlimited" // 与 unlimited.middleware.js 的 strategies key 对应
+const DEFAULT_PORT = 3479
+
+// ---- 状态 -----------------------------------------------------------------
+
+function stateDir() {
+  if (process.env.XDG_STATE_HOME) return path.join(process.env.XDG_STATE_HOME, PLUGIN)
+  return path.join(os.homedir(), ".local", "state", PLUGIN)
+}
+
+const STATE_FILE = path.join(stateDir(), "state.json")
+
+function loadState() {
+  try {
+    const s = JSON.parse(readFileSync(STATE_FILE, "utf8"))
+    return {
+      // 用户点名要维护的模型键（merge 或归一化 id），删组即从此移除
+      wanted: Array.isArray(s.wanted) ? s.wanted : [],
+      blacklist: s.blacklist && typeof s.blacklist === "object" ? s.blacklist : {},
+      bili: s.bili && typeof s.bili === "object" ? s.bili : {},
+      groupDefaults: s.groupDefaults && typeof s.groupDefaults === "object" ? s.groupDefaults : {},
+      lastSync: s.lastSync || null,
+      lastBili: s.lastBili || null,
+      lastError: s.lastError || "",
+    }
+  } catch {
+    return { wanted: [], blacklist: {}, bili: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastError: "" }
+  }
+}
+
+function saveState(s) {
+  mkdirSync(path.dirname(STATE_FILE), { recursive: true })
+  const tmp = STATE_FILE + ".tmp"
+  writeFileSync(tmp, JSON.stringify(s, null, 2))
+  renameSync(tmp, STATE_FILE)
+}
+
+// ---- magpie 调用 ----------------------------------------------------------
+
+// web API（3430）要 cookie，key 在容器 env 里。
+const WEB_KEY = process.env.MAGPIE_WEB_KEY || ""
+const WEB_PORT = process.env.MAGPIE_WEB_PORT || "3430"
+
+function loopback(addr) {
+  let a = addr || "127.0.0.1:3425"
+  if (a.startsWith("0.0.0.0:")) a = "127.0.0.1:" + a.slice(8)
+  if (a.startsWith("[::]:")) a = "127.0.0.1:" + a.slice(5)
+  return a
+}
+
+function webBase() {
+  return "http://" + loopback(process.env.MAGPIE_ADDR).replace(/:\d+$/, "") + ":" + WEB_PORT
+}
+
+function gatewayBase() {
+  return "http://" + loopback(process.env.MAGPIE_ADDR)
+}
+
+// 页面上「打开 magpie」要的是浏览器能到的地址：MAGPIE_PUBLIC_URL 是网关口，
+// web UI 在 3430。
+function publicWeb() {
+  const pub = process.env.MAGPIE_PUBLIC_URL || ""
+  if (!pub) return ""
+  try {
+    const u = new URL(pub)
+    u.port = WEB_PORT
+    u.pathname = "/"
+    u.search = ""
+    return u.origin
+  } catch {
+    return ""
+  }
+}
+
+async function web(pathname, init) {
+  const r = await fetch(webBase() + pathname, {
+    ...init,
+    headers: { "content-type": "application/json", cookie: "magpie_web_3430=" + WEB_KEY, ...(init && init.headers) },
+    signal: AbortSignal.timeout(30000),
+  })
+  const text = await r.text()
+  if (!r.ok) throw new Error(pathname + " → " + r.status + " " + text.slice(0, 200))
+  return text ? JSON.parse(text) : null
+}
+
+async function readProviders(state) {
+  const r = await web("/api/providers")
+  return Array.isArray(r.providers) ? r.providers : []
+}
+
+async function readGroups() {
+  const r = await web("/api/groups")
+  return Array.isArray(r.groups) ? r.groups : []
+}
+
+// ---- 组维护（需求②③④） ---------------------------------------------------
+
+function defaultGroup(g, opts) {
+  const d = opts || {}
+  return {
+    id: groupId(g.key),
+    name: "magpie-auto-group/" + g.name,
+    note: "由 " + PLUGIN + " 自动维护",
+    members: g.members.map((m) => m.provider + "/" + m.model),
+    routing: d.routing || ROUTING,
+    affinity: d.affinity === undefined ? "session" : d.affinity,
+    firstToken: d.firstToken === undefined ? 60 : Number(d.firstToken),
+    context: d.context === undefined ? 0 : Number(d.context),
+    sink: d.sink === undefined ? true : !!d.sink,
+    unlists: d.unlists === undefined ? true : !!d.unlists,
+  }
+}
+
+// 只维护用户点名的模型：wanted 里的每个键，找到就建/补成员，找不到就跳过。
+async function syncGroups(state) {
+  const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
+  const existing = new Map(groups.map((g) => [g.id, g]))
+  const added = [], updated = [], missing = []
+
+  for (const key of state.wanted) {
+    const g = groupByModel(providers, key, { blacklist: state.blacklist })
+    if (!g) { missing.push(key); continue }
+    const want = defaultGroup(g, state.groupDefaults)
+    const have = existing.get(want.id)
+    if (!have) {
+      await web("/api/groups/save", { method: "POST", body: JSON.stringify(want) })
+      added.push(want.id)
+      continue
+    }
+    // 后续新增的供应商自动追加；已有成员（含 :high 之类的档位后缀）原样保留。
+    const haveMembers = new Set((have.members || []).map((m) => String(m).replace(/:[a-z]+$/, "")))
+    const add = want.members.filter((m) => !haveMembers.has(m))
+    if (add.length) {
+      await web("/api/groups/save", {
+        method: "POST",
+        body: JSON.stringify({ ...want, name: have.name || want.name, members: [...(have.members || []), ...add] }),
+      })
+      updated.push({ id: want.id, added: add })
+    }
+  }
+
+  state.lastSync = { at: Date.now(), wanted: state.wanted.length, added: added.length, updated: updated.length, missing }
+  saveState(state)
+  return { added, updated, missing }
+}
+
+async function deleteGroup(state, key) {
+  const id = groupId(key)
+  // 组可能已经不在（用户先在 magpie 里删了），那不是错误：仍然从维护列表移除。
+  await web("/api/groups/delete", { method: "POST", body: JSON.stringify({ ids: [id] }) }).catch((e) => {
+    if (!/no group/.test(String((e && e.message) || e))) throw e
+  })
+  state.wanted = state.wanted.filter((k) => k !== key)
+  saveState(state)
+  return id
+}
+
+// ---- bili 同步（需求⑤） ---------------------------------------------------
+
+async function syncBili(state) {
+  const b = state.bili
+  const base = String(b.url || "").replace(/\/+$/, "")
+  if (!base) throw new Error("还没有配置 bili 地址")
+
+  const r = await fetch(gatewayBase() + "/v1/models", { signal: AbortSignal.timeout(30000) })
+  if (!r.ok) throw new Error("GET /v1/models → " + r.status)
+  const models = await r.json()
+  const want = {}
+  for (const m of models.data || []) {
+    const ctx = Number(m.context_window || m.context_length || 0)
+    if (!ctx || !m.id) continue
+    want[m.id] = { context: ctx, output: Number(m.max_output_tokens || 0) }
+  }
+
+  // bili 的 providers 是整体替换：必须先读、只改目标上游、再写回。
+  const cfgRes = await fetch(base + "/__bili/config", { signal: AbortSignal.timeout(30000) })
+  if (!cfgRes.ok) throw new Error("GET /__bili/config → " + cfgRes.status)
+  const cfg = await cfgRes.json()
+  const providers = cfg.providers || {}
+  const target = b.upstream || Object.keys(providers)[0]
+  if (!target || !providers[target]) throw new Error("bili 配置里没有上游 " + (target || "(空)"))
+
+  const before = providers[target].models || {}
+  const merged = {}
+  for (const [k, v] of Object.entries(want)) merged[k] = { ...(before[k] || {}), ...v }
+  providers[target].models = merged
+
+  const put = await fetch(base + "/__bili/config", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ providers }),
+    signal: AbortSignal.timeout(30000),
+  })
+  if (!put.ok) throw new Error("PUT /__bili/config → " + put.status + " " + (await put.text()).slice(0, 200))
+  await fetch(base + "/__bili/config/reload", { method: "POST", signal: AbortSignal.timeout(15000) }).catch(() => {})
+
+  state.lastBili = {
+    at: Date.now(),
+    upstream: target,
+    models: Object.keys(merged).length,
+    added: Object.keys(merged).filter((k) => !before[k]).length,
+    removed: Object.keys(before).filter((k) => !merged[k]).length,
+  }
+  saveState(state)
+  return state.lastBili
+}
+
+// ---- 后台循环 ------------------------------------------------------------
+
+let looping = false
+async function loop() {
+  if (looping) return
+  looping = true
+  try {
+    const state = loadState()
+    const every = Math.max(30, Number(state.bili.everySeconds) || 300) * 1000
+    await syncGroups(state).catch((e) => console.error("[auto-group] sync:", e.message))
+    if (state.bili.url && state.bili.on) {
+      await syncBili(state).catch((e) => console.error("[auto-group] bili:", e.message))
+    }
+    setTimeout(loop, every).unref?.()
+  } finally {
+    looping = false
+  }
+}
+
+// ---- HTTP -----------------------------------------------------------------
+
+function hostOK(req, port) {
+  const h = String(req.headers.host || "")
+  return h === "127.0.0.1:" + port || h === "localhost:" + port
+}
+
+function originOK(req) {
+  // 沙盒 frame 的请求带 Origin: null，导航不带 Origin；其它站点一律拒。
+  const o = req.headers.origin
+  return o === undefined || o === "null"
+}
+
+function send(res, code, body, type) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body)
+  res.writeHead(code, {
+    "content-type": type || "application/json; charset=utf-8",
+    "content-length": buf.length,
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+  })
+  res.end(buf)
+}
+
+function json(res, code, v) {
+  send(res, code, JSON.stringify(v), "application/json; charset=utf-8")
+}
+
+async function snapshot(state) {
+  const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
+  const opts = { blacklist: state.blacklist }
+  const found = []
+  for (const key of state.wanted) {
+    const g = groupByModel(providers, key, opts)
+    const id = groupId(key)
+    const have = groups.find((x) => x.id === id)
+    found.push({
+      key,
+      id,
+      name: g ? g.name : key,
+      members: g ? g.members.map((m) => m.provider + "/" + m.model) : [],
+      exists: !!have,
+      groupMembers: have ? (have.members || []).length : 0,
+      routing: have ? have.routing : "",
+    })
+  }
+  return {
+    version: VERSION,
+    routing: ROUTING,
+    web: webBase(),
+    gateway: gatewayBase(),
+    providers: providers.map((p) => ({
+      id: p.id,
+      name: p.name || p.id,
+      off: p.off === true,
+      models: (p.models || []).filter((m) => m.on !== false).length,
+      blocked: state.blacklist[p.id] === true,
+    })),
+    found,
+    state: {
+      wanted: state.wanted,
+      blacklist: state.blacklist,
+      bili: state.bili,
+      groupDefaults: state.groupDefaults,
+      lastSync: state.lastSync,
+      lastBili: state.lastBili,
+      lastError: state.lastError,
+    },
+  }
+}
+
+// magpie 连不上时页面仍要能开：返回带错误的快照，而不是 500 白屏。
+async function safeSnapshot(state) {
+  try {
+    return await snapshot(state)
+  } catch (e) {
+    return {
+      version: VERSION,
+      routing: ROUTING,
+      web: publicWeb(),
+      gateway: gatewayBase(),
+      providers: [],
+      found: [],
+      state: { ...state, lastError: String((e && e.message) || e) },
+    }
+  }
+}
+
+async function handle(req, res, port) {
+  if (!originOK(req)) return json(res, 403, { error: "only this plugin's page may call the service" })
+  if (!hostOK(req, port)) return json(res, 403, { error: "invalid host" })
+
+  const url = new URL(req.url, "http://127.0.0.1")
+  const p = url.pathname
+  const q = url.searchParams
+
+  try {
+    // 所有动作都是 GET + 跳回首页：沙盒 frame 没有 allow-forms，也不能 fetch。
+    if (p === "/add") {
+      const state = loadState()
+      const providers = await readProviders(state)
+      const keys = matchModel(providers, q.get("model"), { blacklist: state.blacklist })
+      for (const k of keys) if (!state.wanted.includes(k)) state.wanted.push(k)
+      saveState(state)
+      if (keys.length) await syncGroups(state)
+      return back(res, keys.length ? "" : "没找到模型 " + (q.get("model") || ""))
+    }
+    if (p === "/remove") {
+      const state = loadState()
+      const key = String(q.get("key") || "")
+      if (q.get("yes") !== "1") return send(res, 200, confirmHTML(key, q), "text/html; charset=utf-8")
+      await deleteGroup(state, key)
+      return back(res)
+    }
+    if (p === "/sync") {
+      const state = loadState()
+      await syncGroups(state)
+      return back(res)
+    }
+    if (p === "/blacklist") {
+      const state = loadState()
+      const id = String(q.get("provider") || "")
+      if (q.get("on") === "1") state.blacklist[id] = true
+      else delete state.blacklist[id]
+      saveState(state)
+      return back(res)
+    }
+    if (p === "/bili") {
+      const state = loadState()
+      state.bili = {
+        ...state.bili,
+        url: String(q.get("url") || "").trim(),
+        upstream: String(q.get("upstream") || "").trim(),
+        everySeconds: Math.max(30, Number(q.get("every")) || 300),
+        on: q.get("on") === "1",
+      }
+      saveState(state)
+      return back(res)
+    }
+    if (p === "/open") {
+      // 需求④：跳到 magpie 的路由组页面。web UI 要 ?k=，key 只在服务端拼。
+      const base = publicWeb() || webBase()
+      res.writeHead(303, { location: base + "/?k=" + encodeURIComponent(WEB_KEY) + "&view=groups", "cache-control": "no-store" })
+      return res.end()
+    }
+    if (p === "/bili/sync") {
+      const state = loadState()
+      try {
+        await syncBili(state)
+        state.lastError = ""
+      } catch (e) {
+        state.lastError = String((e && e.message) || e)
+      }
+      saveState(state)
+      return back(res)
+    }
+    if (p === "/api/state") return json(res, 200, await safeSnapshot(loadState()))
+    if (p === "/" || p === "/index.html") return send(res, 200, pageHTML(await safeSnapshot(loadState()), q), "text/html; charset=utf-8")
+    return json(res, 404, { error: "no " + req.method + " " + p })
+  } catch (e) {
+    return json(res, 500, { error: String((e && e.message) || e) })
+  }
+}
+
+// 沙盒 frame 没有 allow-modals，confirm() 直接返回 false，只能自己画确认页。
+function confirmHTML(key, q) {
+  const zh = String(q.get("lang") || "zh").startsWith("zh")
+  const t = (a, b) => (zh ? a : b)
+  return `<!doctype html><html lang="${zh ? "zh" : "en"}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>${t("删除自动组", "Delete group")}</title>
+<style>body{margin:0;padding:1.2em;font:14px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif;color-scheme:light dark}
+a{display:inline-block;margin-right:.6em;padding:.25em .8em;border:1px solid currentColor;border-radius:6px;text-decoration:none;color:inherit}
+a.pri{background:#2563eb;border-color:#2563eb;color:#fff}a.danger{color:#b91c1c}</style></head>
+<body><p>${t("删除路由组", "Delete routing group")} <code>${esc(groupId(key))}</code>？<br>
+<span style="opacity:.7">${t("删除后不再自动维护它。", "It will no longer be maintained automatically.")}</span></p>
+<p><a class="danger" href="remove?key=${encodeURIComponent(key)}&yes=1">${t("删除", "delete")}</a><a href="./">${t("取消", "cancel")}</a></p>
+</body></html>`
+}
+
+function back(res, err) {
+  res.writeHead(303, { location: err ? "./?err=" + encodeURIComponent(err) : "./", "cache-control": "no-store" })
+  res.end()
+}
+
+let server = null
+export async function startServer(opts) {
+  const o = opts || {}
+  if (server) return server.address().port
+  const want = Number(o.port) || Number(process.env.PORT) || DEFAULT_PORT
+  server = createServer((req, res) => {
+    handle(req, res, server.address().port).catch((e) => json(res, 500, { error: String(e) }))
+  })
+  await new Promise((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(want, "127.0.0.1", resolve)
+  })
+  // 开机跑一次，之后按 bili.everySeconds（最小 30s）
+  setTimeout(loop, 1500).unref?.()
+  return server.address().port
+}
+
+// ---- UI ------------------------------------------------------------------
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]))
+}
+
+function pageHTML(d, q) {
+  const err = q.get("err") || d.state.lastError || ""
+  const lang = String(q.get("lang") || "zh").startsWith("zh") ? "zh" : "en"
+  const zh = lang === "zh"
+  const t = (a, b) => (zh ? a : b)
+  const theme = q.get("theme") === "dark" ? "dark" : q.get("theme") === "light" ? "light" : ""
+  const b = d.state.bili || {}
+  const s = d.state.lastSync
+  const lb = d.state.lastBili
+
+  const providerRows = d.providers.map((p) =>
+    `<tr><td><a class="act${p.blocked ? "" : " on"}" href="blacklist?provider=${encodeURIComponent(p.id)}&on=${p.blocked ? 0 : 1}">${p.blocked ? t("加入", "join") : t("排除", "exclude")}</a></td>` +
+    `<td>${esc(p.name)}${p.off ? ` <span class="pill">${t("已关闭", "off")}</span>` : ""}</td>` +
+    `<td class="num">${p.models}</td></tr>`
+  ).join("")
+
+  const foundRows = d.found.length
+    ? d.found.map((f) =>
+      `<tr><td>${esc(f.name)}<div class="mut sm"><code>${esc(f.id)}</code></div></td>` +
+      `<td>${f.members.length ? f.members.map((m) => `<code class="blk">${esc(m)}</code>`).join("") : `<span class="mut">${t("当前没有 2 个以上已启用供应商提供它", "no longer offered by 2+ enabled providers")}</span>`}</td>` +
+      `<td>${f.exists ? `<span class="pill ok">${t("已建", "built")}</span> <span class="mut sm">${f.groupMembers} ${t("成员", "members")}</span>` : `<span class="pill warn">${t("待建", "pending")}</span>`}</td>` +
+      `<td class="right"><a class="act" href="open">${t("打开 magpie", "open magpie")}</a> ` +
+      `<a class="act danger" href="remove?key=${encodeURIComponent(f.key)}">${t("删除", "delete")}</a></td></tr>`
+    ).join("")
+    : `<tr><td colspan="4" class="mut">${t("还没有维护任何模型。在上面输入模型名添加。", "Nothing maintained yet. Add a model name above.")}</td></tr>`
+
+  return `<!doctype html>
+<html lang="${lang}"${theme ? ` data-theme="${theme}"` : ""}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${t("自动路由组", "Auto Group")}</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#1b1b1b;--mut:#6b7280;--bd:#e5e7eb;--card:#fafafa;--pri:#2563eb;--ok:#15803d;--warn:#a16207;--err:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--mut:#9aa0a6;--bd:#2c3036;--card:#1c1f24;--pri:#5b8dff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}}
+[data-theme=dark]{--bg:#16181c;--fg:#e8eaed;--mut:#9aa0a6;--bd:#2c3036;--card:#1c1f24;--pri:#5b8dff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}
+[data-theme=light]{--bg:#fff;--fg:#1b1b1b;--mut:#6b7280;--bd:#e5e7eb;--card:#fafafa;--pri:#2563eb;--ok:#15803d;--warn:#a16207;--err:#b91c1c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif}
+header{display:flex;gap:.75em;align-items:baseline;flex-wrap:wrap;padding:.8em 1em;border-bottom:1px solid var(--bd)}
+h1{font-size:15px;margin:0;font-weight:650}
+h2{font-size:13px;margin:0 0 .6em;font-weight:600}
+main{padding:1em;max-width:64em}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:.9em 1em;margin-bottom:.9em}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:.4em .45em;border-bottom:1px solid var(--bd);vertical-align:top}
+th{color:var(--mut);font-weight:500;font-size:12px}
+tr:last-child td{border-bottom:0}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.right{text-align:right;white-space:nowrap}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+code.blk{display:inline-block;background:var(--bg);border:1px solid var(--bd);border-radius:5px;padding:.05em .35em;margin:.1em .2em .1em 0}
+.mut{color:var(--mut)}
+.sm{font-size:12px}
+.act{display:inline-block;font:inherit;font-size:12px;padding:.2em .6em;border:1px solid var(--bd);background:var(--bg);color:var(--fg);border-radius:6px;text-decoration:none;cursor:pointer}
+.act.on{border-color:var(--pri);color:var(--pri)}
+.act.pri{background:var(--pri);border-color:var(--pri);color:#fff}
+.act.danger{color:var(--err);border-color:color-mix(in oklab,var(--err) 40%,var(--bd))}
+.pill{display:inline-block;font-size:11px;padding:.05em .45em;border-radius:999px;border:1px solid var(--bd);color:var(--mut)}
+.pill.ok{border-color:var(--ok);color:var(--ok)}
+.pill.warn{border-color:var(--warn);color:var(--warn)}
+.row{display:flex;gap:.5em;align-items:center;flex-wrap:wrap;margin:.3em 0}
+input[type=text],input[type=number],select{font:inherit;font-size:13px;padding:.3em .45em;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
+input[type=text]{min-width:16em}
+.err{color:var(--err);font-size:12px;margin:.4em 0 0}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.25em .8em;margin:0;font-size:13px}
+dt{color:var(--mut)}
+dd{margin:0}
+</style>
+</head>
+<body>
+<header>
+  <h1>${t("自动路由组", "Auto Group")}</h1>
+  <span class="mut sm">v${esc(d.version)} · <code>${esc(d.routing)}</code></span>
+</header>
+<main>
+${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
+
+<div class="card">
+  <h2>${t("按模型名建组", "Group by model name")}</h2>
+  <p class="mut sm" style="margin:0 0 .6em">${t("输入模型名（如 deepseek-v4.1-flash），把所有已启用供应商里提供它的自动建成一个路由组；之后新增的供应商会自动追加。", "Enter a model name (e.g. deepseek-v4.1-flash): every enabled provider offering it becomes one routing group, and providers added later join automatically.")}</p>
+  <div class="row">
+    <input type="text" id="model" placeholder="${t("模型名", "model name")}" autocomplete="off">
+    <button class="act pri" id="add">${t("添加并建组", "add & build")}</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>${t("维护中的自动组", "Maintained groups")}</h2>
+  <table>
+    <thead><tr><th>${t("模型 / 组 id", "model / group id")}</th><th>${t("成员", "members")}</th><th>${t("状态", "status")}</th><th></th></tr></thead>
+    <tbody>${foundRows}</tbody>
+  </table>
+  <div class="row" style="margin-top:.7em">
+    <a class="act" href="sync">${t("立即同步", "sync now")}</a>
+    <span class="mut sm">${s ? t("上次 ", "last ") + new Date(s.at).toLocaleString() + t(" · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>${t("供应商黑名单", "Provider blacklist")}</h2>
+  <p class="mut sm" style="margin:0 0 .6em">${t("被排除的供应商不会被自动加进任何组（不会关闭该供应商）。", "Excluded providers never join a group automatically (the provider itself stays on).")}</p>
+  <table>
+    <thead><tr><th></th><th>${t("供应商", "provider")}</th><th class="num">${t("模型", "models")}</th></tr></thead>
+    <tbody>${providerRows}</tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>billion-context ${t("同步", "sync")}</h2>
+  <div class="row">
+    <input type="text" id="burl" value="${esc(b.url || "")}" placeholder="http://192.168.1.118:8788">
+    <input type="text" id="bup" value="${esc(b.upstream || "")}" placeholder="${t("上游键（留空取第一个）", "upstream key (first if empty)")}" style="min-width:14em">
+    <label class="mut sm">${t("间隔秒", "every")} <input type="number" id="bevery" min="30" step="30" value="${Number(b.everySeconds) || 300}" style="width:5.5em"></label>
+    <label class="mut sm"><input type="checkbox" id="bon"${b.on ? " checked" : ""}> ${t("定时同步", "on a timer")}</label>
+    <button class="act pri" id="bsave">${t("保存", "save")}</button>
+    <a class="act" href="bili/sync">${t("立即同步一次", "sync once")}</a>
+  </div>
+  <p class="mut sm" style="margin:.6em 0 0">${t("把 magpie 的 /v1/models 合并进 bili 该上游的 models 表（不删已有项），随后调用 /__bili/config/reload。", "Merges magpie's /v1/models into that bili upstream's model table (nothing existing is removed), then calls /__bili/config/reload.")}</p>
+  <p class="mut sm" style="margin:.3em 0 0">${lb ? t("上次 ", "last ") + new Date(lb.at).toLocaleString() + ` · ${esc(lb.upstream)} · ${lb.models} ${t("个模型", "models")} (+${lb.added} / -${lb.removed})` : t("还没同步过", "never synced")}</p>
+</div>
+
+<div class="card">
+  <h2>${t("关于", "About")}</h2>
+  <dl>
+    <dt>${t("策略", "strategy")}</dt><dd><code>${esc(d.routing)}</code> — ${t("无限火力：免费额度快到期 → 免费额度 → 5 小时用量快到期 → 5 小时用量 → 永久额度", "unlimited: expiring free quota → free quota → expiring 5h window → 5h window → permanent")}</dd>
+    <dt>magpie</dt><dd><code>${esc(d.web)}</code></dd>
+    <dt>gateway</dt><dd><code>${esc(d.gateway)}</code></dd>
+  </dl>
+  <p class="mut sm" style="margin:.7em 0 0">${t("策略跑在 magpie 的 moejs 里，只拿得到每个 seat 的 key / used / soon / pace / tokens / resting，没有免费额度与窗口类型字段，所以按 soon（各窗口重置点）近似分档：≤6h 视为 5 小时窗，≤24h 视为免费额度快到期。", "The strategy runs inside magpie's moejs and only sees each seat's key / used / soon / pace / tokens / resting — no free-quota or window-type field. Tiers are approximated from soon (each window's reset): ≤6h is the 5h window, ≤24h is expiring free quota.")}</p>
+</div>
+</main>
+<script>
+// 沙盒 frame 只有 allow-scripts：没有 allow-forms（表单提交会被拦），也不能 fetch。
+// 所以动作一律是导航到服务的 GET 路径，服务改完状态 303 跳回首页。
+const go = (u) => { location.href = u }
+const add = document.getElementById("add")
+if (add) add.onclick = () => {
+  const v = document.getElementById("model").value.trim()
+  if (v) go("add?model=" + encodeURIComponent(v))
+}
+const bsave = document.getElementById("bsave")
+if (bsave) bsave.onclick = () => {
+  const p = new URLSearchParams({
+    url: document.getElementById("burl").value.trim(),
+    upstream: document.getElementById("bup").value.trim(),
+    every: String(Number(document.getElementById("bevery").value) || 300),
+    on: document.getElementById("bon").checked ? "1" : "0",
+  })
+  go("bili?" + p.toString())
+}
+</script>
+</body>
+</html>`
+}

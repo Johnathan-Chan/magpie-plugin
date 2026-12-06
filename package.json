@@ -1,0 +1,52 @@
+{
+  "name": "magpie-auto-group",
+  "version": "0.1.0",
+  "description": "magpie 的「无限火力」路由策略 + 按模型名自动建路由组 + bili 模型配置同步。A magpie plugin: an unlimited-firepower routing strategy, auto routing groups per model name, and a bili model-table sync, with its own config page.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "server.mjs",
+    "unlimited.middleware.js",
+    "lib.js",
+    "page",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "routing",
+    "quota"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "magpie": {
+    "name": "Auto Group",
+    "summary": {
+      "en": "Adds an \"unlimited\" routing strategy that burns expiring free quota first, keeps routing groups per model name across every enabled provider, and syncs magpie's model table into a billion-context (bili) upstream.",
+      "zh": "新增「无限火力」路由策略（免费额度快到期 > 免费额度 > 5 小时窗快到期 > 5 小时窗 > 永久额度），按模型名把所有已启用供应商里的同款模型自动建成路由组，并可定时把 magpie 的模型表同步进 billion-context（bili）的上游配置。"
+    },
+    "middleware": "./unlimited.middleware.js",
+    "page": {
+      "title": "Auto Group",
+      "titles": {
+        "en": "Auto Group",
+        "zh": "自动路由组"
+      },
+      "file": "page/index.html",
+      "service": {
+        "port": 3479,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 3479
+    }
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
