@@ -577,7 +577,11 @@ async function handle(req, res, port) {
       if (w.keys.length) {
         // 同一模型再添加别的叫法：并进已有的那一项，而不是建第二个组。
         const same = state.wanted.find((x) => x.id === w.id)
-        if (same) same.aliases = [...new Set([...(same.aliases || []), ...w.aliases])]
+        if (same) {
+          same.aliases = [...new Set([...(same.aliases || []), ...w.aliases])]
+          // 叫法变了，之前判否的键要重新问一遍（新叫法可能正好是它）。
+          same.rejected = []
+        }
         else state.wanted.push(w)
         saveState(state)
         await syncGroups(state)
