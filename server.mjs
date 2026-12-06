@@ -40,7 +40,9 @@ function loadState() {
         const keys = Array.isArray(w.keys) ? w.keys : []
         // 老条目没有 aliases：把原来的 q 和已经匹配到的键都当别名，组不会缩小。
         const aliases = Array.isArray(w.aliases) ? w.aliases : [...new Set([...splitAliases(w.q), ...keys])]
-        return { ...w, aliases, keys }
+        // rejected / mergedAt 是策略模型时代的字段，现在不用了。
+        const { rejected, mergedAt, ...rest } = w
+        return { ...rest, aliases, keys }
       }).filter((w) => w && w.keys.length),
       blacklist: s.blacklist && typeof s.blacklist === "object" ? s.blacklist : {},
       bili: s.bili && typeof s.bili === "object" ? s.bili : {},
