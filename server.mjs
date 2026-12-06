@@ -256,8 +256,9 @@ async function askModel(state, aliases, index) {
     probe.kind === "d3"
       ? await askD3(probe.base, aliases, index)
       : await askChat(probe.base, state, aliases, index)
-  state.lastLlm = { at: Date.now(), query: aliases.join(" | "), kind: probe.kind, name: out.name, keys: out.keys, model: out.model }
-  return out
+  // lastLlm 只由 /add 的解析写：定时同步问的是「新键里有没有同款」，
+  // 写进来会让页面把「没找到新的」误显示成「这次添加一个键都没匹配」。
+  return { ...out, kind: probe.kind }
 }
 
 async function firstModel(base) {
@@ -289,6 +290,7 @@ async function resolveWanted(state, query, providers) {
   if (state.llm && state.llm.url) {
     try {
       const out = await askModel(state, aliases, index)
+      state.lastLlm = { at: Date.now(), query: aliases.join(" | "), kind: out.kind, name: out.name, keys: [], model: out.model }
       if (out && out.keys.length) {
         // 策略模型给的键并进来，别名命中的永远保留。
         const merged = [...new Set([...named, ...out.keys])]
