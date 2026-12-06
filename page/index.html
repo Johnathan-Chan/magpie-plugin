@@ -4,8 +4,19 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Auto Group</title>
-  <!-- 页面 CSP 是 connect-src 'none'：这里只能跳转，不能探测。真正的 UI 由 service 吐出。 -->
-  <meta http-equiv="refresh" content="6;url=about:blank" />
+  <!--
+    带路页：把 magpie 的框架导航到本插件的 service（真正的配置页由它吐出）。
+
+    两条硬约束决定了这里的样子：
+    - 页面 CSP 是 connect-src 'none'，不能探测服务，只能直接跳；
+    - 页面必须加载 _magpie/bridge.js 并发 hello，否则 magpie 10 秒后判定
+      「页面没有响应」。
+    所以脚本放在 boot.js（外部文件）里，magpie 会把它内联并加 hash；
+    内联 <script> 没有 hash，会被 script-src 拦掉。
+
+    meta refresh 是兜底：boot.js 没跑起来时 6 秒后仍能走本机端口。
+  -->
+  <meta id="go" http-equiv="refresh" content="6;url=http://127.0.0.1:3479/" />
   <style>
     :root { color-scheme: light dark; }
     body { margin: 0; display: grid; place-items: center; min-height: 60vh;
@@ -21,57 +32,11 @@
 </head>
 <body>
   <div class="box">
-    <b>自动路由组</b>
+    <b id="head">自动路由组</b>
     <p class="msg" id="msg">正在连接 magpie 宿主桥接…</p>
     <div class="bar"><i id="bar"></i></div>
   </div>
-  <script>
-    // 带路页：优先用 magpie 反代的 service 地址（页面留在 magpie 源、由 magpie 的 key 保护），
-    // 桌面窗口没有 service 时回退 127.0.0.1:<port>。不探测服务：CSP 不允许。
-    (async () => {
-      const DEFAULT_PORT = 3479
-      const bar = document.getElementById("bar")
-      const msg = document.getElementById("msg")
-      const say = (t, bad) => { if (msg) { msg.textContent = t; msg.classList.toggle("bad", !!bad) } }
-      const setBar = (p) => { if (bar) bar.style.width = p + "%" }
-      setBar(20)
-      const creep = setInterval(() => setBar(Math.min(40, (parseFloat(bar && bar.style.width) || 20) + 3)), 300)
-
-      let lang = String(navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en"
-      let theme = ""
-      let port = DEFAULT_PORT
-      let service = ""
-      try {
-        const cur = await (window.magpie && window.magpie.ready)
-        if (cur) {
-          if (typeof cur.lang === "string" && cur.lang) lang = cur.lang.toLowerCase().startsWith("zh") ? "zh" : "en"
-          if (typeof cur.dark === "boolean") theme = cur.dark ? "dark" : "light"
-        }
-      } catch (e) { /* 桥接失败也要能回退 */ }
-      try {
-        const opts = await (window.magpie && window.magpie.options && window.magpie.options.get && window.magpie.options.get())
-        const n = Number(opts && opts.port)
-        if (Number.isInteger(n) && n > 0 && n < 65536) port = n
-      } catch (e) { /* 用默认口 */ }
-      try {
-        const s = window.magpie && window.magpie.service
-        if (typeof s === "string" && /^https?:\/\//.test(s)) service = s
-      } catch (e) { /* 桌面 */ }
-
-      clearInterval(creep)
-      setBar(75)
-      say(service ? "已定位配置页，正在跳转…" : "正在打开本机配置页…")
-      let target = service || ("http://127.0.0.1:" + port + "/")
-      try {
-        const u = new URL(target, location.href)
-        u.searchParams.set("lang", lang)
-        if (theme) u.searchParams.set("theme", theme)
-        target = u.href
-      } catch (e) { /* 保持原样 */ }
-      const go = document.querySelector('meta[http-equiv="refresh"]')
-      if (go) go.setAttribute("content", "0;url=" + target)
-      setTimeout(() => { try { location.replace(target) } catch (e) {} }, 300)
-    })()
-  </script>
+  <script src="_magpie/bridge.js"></script>
+  <script src="boot.js"></script>
 </body>
 </html>
