@@ -1,7 +1,7 @@
 // 自检：node --test（不依赖 magpie，也不需要网络）。
 import test from "node:test"
 import assert from "node:assert/strict"
-import { aliasKeys, groupByModel, groupId, matchModel, modelKey, normKey, orderSeats, quotaTier, splitAliases } from "./lib.js"
+import { aliasKeys, applyMerge, groupByModel, groupId, matchModel, modelKey, normKey, orderSeats, pickModel, quotaTier, splitAliases } from "./lib.js"
 
 const providers = [
   { id: "workbuddy", name: "WorkBuddy", models: [{ id: "deepseek-v4.1-flash", merge: "deepseek-v4-1-flash", context: 1000000 }] },
@@ -105,4 +105,16 @@ test("aliasKeys 取各叫法命中键的并集，组里能收全不同叫法的�
 test("aliasKeys 的 merge 键与归一化键不会重复", () => {
   const keys = aliasKeys(providers, ["deepseek-v4-1-flash", "DeepSeek V4.1 Flash"])
   assert.deepEqual(keys, ["deepseek-v4-1-flash"])
+})
+
+test("pickModel 从带前后文的回复里取出已知键", () => {
+  const out = pickModel('思考中… {"name":"DeepSeek V4.1 Flash","keys":["deepseek-v4-1-flash","nope"]} 完毕', ["deepseek-v4-1-flash"])
+  assert.deepEqual(out, { name: "DeepSeek V4.1 Flash", keys: ["deepseek-v4-1-flash"] })
+})
+
+test("applyMerge 保留别名命中的键，新键判否进 rejected", () => {
+  const m = applyMerge(["deepseekv41flash"], ["deepseek-v4-1-flash"], ["deepseekv41flash", "deepseekflash"])
+  assert.deepEqual(m.keys, ["deepseek-v4-1-flash", "deepseekv41flash"])
+  assert.deepEqual(m.added, ["deepseekv41flash"])
+  assert.deepEqual(m.rejected, ["deepseekflash"])
 })

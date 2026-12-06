@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { aliasKeys, enabledModels, groupByModel, groupId, nearMiss, splitAliases } from "./lib.js"
+import { aliasKeys, applyMerge, enabledModels, groupByModel, groupId, nearMiss, pickModel, splitAliases } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -40,19 +40,20 @@ function loadState() {
         const keys = Array.isArray(w.keys) ? w.keys : []
         // 老条目没有 aliases：把原来的 q 和已经匹配到的键都当别名，组不会缩小。
         const aliases = Array.isArray(w.aliases) ? w.aliases : [...new Set([...splitAliases(w.q), ...keys])]
-        // rejected / mergedAt 是策略模型时代的字段，现在不用了。
-        const { rejected, mergedAt, ...rest } = w
-        return { ...rest, aliases, keys }
+        return { ...w, aliases, keys }
       }).filter((w) => w && w.keys.length),
       blacklist: s.blacklist && typeof s.blacklist === "object" ? s.blacklist : {},
       bili: s.bili && typeof s.bili === "object" ? s.bili : {},
+      llm: s.llm && typeof s.llm === "object" ? s.llm : {},
       groupDefaults: s.groupDefaults && typeof s.groupDefaults === "object" ? s.groupDefaults : {},
       lastSync: s.lastSync || null,
       lastBili: s.lastBili || null,
+      lastLlm: s.lastLlm || null,
+      lastMerge: s.lastMerge || null,
       lastError: s.lastError || "",
     }
   } catch {
-    return { wanted: [], blacklist: {}, bili: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastError: "" }
+    return { wanted: [], blacklist: {}, bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastMerge: null, lastError: "" }
   }
 }
 
@@ -121,6 +122,153 @@ async function readGroups() {
   return Array.isArray(r.groups) ? r.groups : []
 }
 
+
+// ---- 策略模型（可选） -----------------------------------------------------
+//
+// 用户可能写多个叫法（用 | 分隔）。配了策略模型，就把「这几个叫法」和网关里
+// 每个候选键一起交给它，由它判断哪些键是同一个底层模型；没配就只用别名匹配。
+
+// 网关里全部候选键 → [{key, samples:[供应商 :: 模型名]}]
+function keyIndex(providers, opts) {
+  const map = new Map()
+  for (const m of enabledModels(providers, opts)) {
+    if (!map.has(m.key)) map.set(m.key, [])
+    const list = map.get(m.key)
+    const s = m.provider + " :: " + m.name
+    if (list.length < 5 && !list.includes(s)) list.push(s)
+  }
+  return [...map].map(([key, samples]) => ({ key, samples }))
+}
+
+// 判断规则是 prompt，不是代码：改这里就能换判断口径。
+const MERGE_RULES = `判断标准：
+1. 同一个底层模型、只是不同供应商的叫法不同（大小写、连字符、vendor 前缀、厂商缩写 sn- 等）→ 是。
+2. 同一模型的日期快照后缀（如 -1017、-20250630）→ 是；真正的版本号不同（如 4.1 与 4.2、5.3 与 5.4）→ 否。
+3. 候选键完全没有任何版本号，而用户的叫法里带版本号 → 否（那通常是另一个更小的模型）。
+4. free / 免费 与付费 → 否。
+5. 尺寸或规格不同（如 35b 与 7b、omni 与普通、next 与普通）→ 否。
+6. 拿不准 → 否。`
+
+// d3 是决策模型（POST /v1/systemone），不是聊天模型：每个候选键问一个是/否，
+// 一次读入所有问题，比逐个聊天快得多，也更容易守住「拿不准就说否」。
+// 阈值 0.8 而非官方的 0.5：实测只输 "glm" 时，glm-5.4 / glm-5.2 会得到 0.59–0.66，
+// 0.5 会把三个版本并成一组。
+const D3_YES = 0.8
+
+function aliasText(aliases) {
+  return (aliases || []).map((a) => `「${a}」`).join("、")
+}
+
+async function askD3(base, aliases, index) {
+  const questions = {}
+  for (const x of index) {
+    questions[x.key] = {
+      type: "noul",
+      instructions:
+        `用户要建一个路由组，这个模型在网关里可能叫：${aliasText(aliases)}。
+` +
+        `候选模型键是「${x.key}」，由这些供应商提供：${x.samples.join("; ")}。
+` +
+        `它和用户说的这个模型是不是同一个底层模型？\n${MERGE_RULES}`,
+    }
+  }
+  const r = await fetch(base + "/systemone", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ state: { task: "LLM 网关模型归并" }, questions }),
+    signal: AbortSignal.timeout(60000),
+  })
+  const text = await r.text()
+  if (!r.ok) throw new Error("策略模型 " + r.status + " " + text.slice(0, 160))
+  const j = JSON.parse(text)
+  const keys = []
+  for (const [k, v] of Object.entries(j.answers || {})) {
+    if (v && !v.error && typeof v.noul === "number" && v.noul >= D3_YES) keys.push(k)
+  }
+  return { name: "", keys, model: j.model || "d3" }
+}
+
+function llmPrompt(aliases, index) {
+  return `你在给一个 LLM 网关做模型归并。下面是网关里已有的模型分组键，括号里是提供它的供应商和它们自己的叫法。
+
+${index.map((x) => "- " + x.key + "  (" + x.samples.join(" | ") + ")").join("\n")}
+
+用户要建的路由组，这个模型在网关里可能叫：${aliasText(aliases)}
+
+判断上面哪些键指的是同一个底层模型，并且和用户说的这个模型是同一个。
+
+硬规则（违反即错）：
+${MERGE_RULES}
+
+只输出一行 JSON，不要解释：
+{"name":"规范显示名","keys":["键1","键2"]}`
+}
+
+async function askChat(base, state, aliases, index) {
+  const l = state.llm || {}
+  const body = {
+    model: l.model || (await firstModel(base)),
+    messages: [{ role: "user", content: llmPrompt(aliases, index) }],
+    temperature: 0,
+    max_tokens: 1500,
+  }
+  if (l.key) body.api_key = l.key // 有些网关只认 body 里的 key，不认 Bearer
+  const headers = { "content-type": "application/json" }
+  if (l.key) headers.authorization = "Bearer " + l.key
+  const r = await fetch(base + "/chat/completions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(60000),
+  })
+  const text = await r.text()
+  if (!r.ok) throw new Error("策略模型 " + r.status + " " + text.slice(0, 160))
+  const j = JSON.parse(text)
+  const msg = (j.choices && j.choices[0] && j.choices[0].message) || {}
+  // 有的模型把答案放在 reasoning 里，content 为 null。
+  const out = pickModel(msg.content || msg.reasoning || msg.reasoning_content, index.map((x) => x.key))
+  return { ...out, model: body.model }
+}
+
+// 两种协议自动区分：GET /models 回 {data:[…]} 是 OpenAI 兼容，回 {models:[…]} 是 d3。
+// 地址允许写 http://host:4101 或 http://host:4102/v1，缺 /v1 时自动补一次。
+async function llmKind(base) {
+  for (const b of [base, base + "/v1"]) {
+    let j
+    try {
+      const r = await fetch(b + "/models", { signal: AbortSignal.timeout(15000) })
+      if (!r.ok) continue
+      j = await r.json()
+    } catch {
+      continue
+    }
+    if (Array.isArray(j && j.models)) return { base: b, kind: "d3" }
+    if (Array.isArray(j && j.data)) return { base: b, kind: "openai" }
+  }
+  throw new Error("策略模型 " + base + " 没有 OpenAI 兼容的 /models，也不是 d3")
+}
+
+async function askModel(state, aliases, index) {
+  const l = state.llm || {}
+  const url = String(l.url || "").trim().replace(/\/+$/, "").replace(/\/(chat\/completions|systemone)$/, "")
+  if (!url) return null
+  const probe = await llmKind(url)
+  const out =
+    probe.kind === "d3"
+      ? await askD3(probe.base, aliases, index)
+      : await askChat(probe.base, state, aliases, index)
+  state.lastLlm = { at: Date.now(), query: aliases.join(" | "), kind: probe.kind, name: out.name, keys: out.keys, model: out.model }
+  return out
+}
+
+async function firstModel(base) {
+  const r = await fetch(base + "/models", { signal: AbortSignal.timeout(15000) })
+  const j = await r.json()
+  const id = j && j.data && j.data[0] && j.data[0].id
+  if (!id) throw new Error("策略模型没有配 model，且 " + base + "/models 里没有模型")
+  return id
+}
+
 // ---- 按别名解析（需求②） -------------------------------------------------
 //
 // 同款模型在不同供应商里叫法不一致（dumate 没有 merge，id 是 deepseek-v41-flash；
@@ -129,11 +277,53 @@ async function readGroups() {
 // 任何一个，就自动进组。
 
 // resolveWanted: 输入（可用 | 分隔多个叫法）→ 要维护的组。
+// 别名匹配先算出来（它一定进组）；配了策略模型就再让它从全部候选键里补。
 // 组 id 取第一个叫法命中的第一个键，所以把规范叫法写在最前面，id 就稳定。
-function resolveWanted(providers, query, blacklist) {
+async function resolveWanted(state, query, providers) {
   const aliases = splitAliases(query)
-  const keys = aliasKeys(providers, aliases, { blacklist })
-  return { q: String(query || "").trim(), name: "", aliases, keys, id: groupId(keys[0] || aliases[0] || "model") }
+  const opts = { blacklist: state.blacklist }
+  const named = aliasKeys(providers, aliases, opts)
+  const index = keyIndex(providers, opts)
+  const allKeys = index.map((x) => x.key)
+  let keys = named
+  let name = ""
+  if (state.llm && state.llm.url) {
+    try {
+      const out = await askModel(state, aliases, index)
+      if (out && out.keys.length) {
+        // 策略模型给的键并进来，别名命中的永远保留。
+        keys = [...new Set([...named, ...out.keys])]
+        name = out.name || ""
+        if (state.lastLlm) state.lastLlm.keys = keys
+      }
+    } catch (e) {
+      state.lastLlm = { at: Date.now(), query: aliases.join(" | "), error: String((e && e.message) || e) }
+    }
+  }
+  // 判为「不是同一个模型」的键记下来，定时同步时不必重问。
+  const rejected = keys.length ? allKeys.filter((k) => !keys.includes(k)) : []
+  return { q: String(query || "").trim(), name, aliases, keys, id: groupId(keys[0] || aliases[0] || "model"), rejected }
+}
+
+// mergeNewKeys: 定时同步时，网关里出现了组还没见过的键（新供应商/新模型），
+// 只把这些新键交给策略模型判断，判为同款的并进组；判为不是的记进 rejected。
+async function mergeNewKeys(state, w, providers) {
+  if (!(state.llm && state.llm.url)) return
+  const opts = { blacklist: state.blacklist }
+  const index = keyIndex(providers, opts)
+  const known = new Set(w.keys || [])
+  const rejected = new Set(w.rejected || [])
+  const fresh = index.filter((x) => !known.has(x.key) && !rejected.has(x.key))
+  if (!fresh.length) return
+  const out = await askModel(state, w.aliases || splitAliases(w.q), fresh)
+  if (!out) return
+  // 策略模型答了「都不是」也算答了：全部记进 rejected，否则每轮同步都重问一遍。
+  const m = applyMerge(out.keys, w.keys, fresh.map((x) => x.key))
+  w.keys = m.keys
+  w.rejected = [...new Set([...(w.rejected || []), ...m.rejected])]
+  if (m.added.length) w.mergedAt = Date.now()
+  state.lastMerge = { at: Date.now(), query: (w.aliases || []).join(" | "), checked: fresh.length, added: m.added }
+  return m.added.length
 }
 
 // ---- 组维护（需求②③④） ---------------------------------------------------
@@ -163,8 +353,10 @@ async function syncGroups(state) {
 
   for (const w of state.wanted) {
     // 每轮都按别名重新匹配：新供应商只要叫法命中其中一个别名，就自动进组。
-    const keys = aliasKeys(providers, w.aliases || splitAliases(w.q), opts)
-    if (keys.length) w.keys = keys
+    const aliased = aliasKeys(providers, w.aliases || splitAliases(w.q), opts)
+    if (aliased.length) w.keys = [...new Set([...w.keys, ...aliased])]
+    // 别名没覆盖到的新键（别的供应商换了叫法）交给策略模型判断，判同款就并进来。
+    await mergeNewKeys(state, w, providers).catch((e) => console.error("[auto-group] merge:", e.message))
     const g = groupByModel(providers, w.keys, opts)
     if (!g) { missing.push(w.q || w.id); continue }
     const want = defaultGroup(g, state.groupDefaults)
@@ -307,15 +499,16 @@ async function snapshot(state) {
   const opts = { blacklist: state.blacklist }
   const found = []
   for (const w of state.wanted) {
-    const keys = aliasKeys(providers, w.aliases || splitAliases(w.q), opts)
-    const g = groupByModel(providers, keys.length ? keys : w.keys, opts)
+    // 显示用别名 + 策略模型并进来的键，跟 syncGroups 的成员保持一致。
+    const keys = [...new Set([...(w.keys || []), ...aliasKeys(providers, w.aliases || splitAliases(w.q), opts)])]
+    const g = groupByModel(providers, keys, opts)
     const have = groups.find((x) => x.id === w.id)
     found.push({
       id: w.id,
       q: w.q || "",
       aliases: w.aliases || splitAliases(w.q),
       name: g ? (w.name || g.name) : (w.name || w.q || w.id),
-      keys: keys.length ? keys : w.keys,
+      keys,
       members: g ? g.members.map((m) => m.provider + "/" + m.model) : [],
       exists: !!have,
       groupMembers: have ? (have.members || []).length : 0,
@@ -342,6 +535,9 @@ async function snapshot(state) {
       groupDefaults: state.groupDefaults,
       lastSync: state.lastSync,
       lastBili: state.lastBili,
+      llm: state.llm,
+      lastLlm: state.lastLlm,
+      lastMerge: state.lastMerge,
       lastError: state.lastError,
     },
   }
@@ -377,7 +573,7 @@ async function handle(req, res, port) {
     if (p === "/add") {
       const state = loadState()
       const providers = await readProviders(state)
-      const w = resolveWanted(providers, q.get("model"), state.blacklist)
+      const w = await resolveWanted(state, q.get("model"), providers)
       if (w.keys.length) {
         // 同一模型再添加别的叫法：并进已有的那一项，而不是建第二个组。
         const same = state.wanted.find((x) => x.id === w.id)
@@ -422,6 +618,16 @@ async function handle(req, res, port) {
         upstream: String(q.get("upstream") || "").trim(),
         everySeconds: Math.max(30, Number(q.get("every")) || 300),
         on: q.get("on") === "1",
+      }
+      saveState(state)
+      return back(res)
+    }
+    if (p === "/llm") {
+      const state = loadState()
+      state.llm = {
+        url: String(q.get("url") || "").trim(),
+        model: String(q.get("model") || "").trim(),
+        key: String(q.get("key") || "").trim(),
       }
       saveState(state)
       return back(res)
@@ -503,6 +709,18 @@ function pageHTML(d, q) {
   const b = d.state.bili || {}
   const s = d.state.lastSync
   const lb = d.state.lastBili
+  const lm = d.state.lastLlm
+  const lg = d.state.lastMerge
+  const lc = d.state.llm || {}
+  const codes = (list) => (list || []).map((k) => `<code>${esc(k)}</code>`).join(" + ")
+  const llmNote = !lm
+    ? t("还没用过策略模型", "strategy model not used yet")
+    : lm.error
+      ? t("上次失败 ", "last failed ") + new Date(lm.at).toLocaleString() + ` · ${esc(lm.query || "")} · ${esc(lm.error)}`
+      : t("上次 ", "last ") + new Date(lm.at).toLocaleString() + ` · ${esc(lm.kind)} ${esc(lm.model || "")} · ${esc(lm.query || "")} → ` + (codes(lm.keys) || t("没有同款", "none"))
+  const mergeNote = lg
+    ? `<br>` + t("定时同步最近一次检查 ", "last background check ") + new Date(lg.at).toLocaleString() + ` · ${esc(lg.query || "")} · ` + t("查了 " + lg.checked + " 个新键", "checked " + lg.checked + " new keys") + " → " + (codes(lg.added) || t("没有新的同款模型", "no new matches"))
+    : ""
 
   const providerRows = d.providers.map((p) =>
     `<tr><td><a class="act${p.blocked ? "" : " on"}" href="blacklist?provider=${encodeURIComponent(p.id)}&on=${p.blocked ? 0 : 1}">${p.blocked ? t("加入", "join") : t("排除", "exclude")}</a></td>` +
@@ -585,6 +803,18 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
 </div>
 
 <div class="card">
+  <h2>${t("策略模型（可选）", "Strategy model (optional)")}</h2>
+  <p class="mut sm" style="margin:0 0 .6em">${t("配上之后，上面写的每个叫法都会和网关里所有模型键一起交给它判断，由它决定哪些键是同一个底层模型；没配就只用名称匹配。支持 d3（如 <code>http://192.168.1.115:4101</code>）与 OpenAI 兼容（如 <code>http://192.168.1.115:4102/v1</code>），地址可省 /v1。", "When set, every name above is judged against all gateway model keys by this model, which decides which keys are the same underlying model; without it only name matching is used. Works with d3 (e.g. <code>http://192.168.1.115:4101</code>) and OpenAI-compatible endpoints (e.g. <code>http://192.168.1.115:4102/v1</code>); /v1 may be omitted.")}</p>
+  <div class="row">
+    <input type="text" id="lurl" value="${esc(lc.url || "")}" placeholder="http://192.168.1.115:4101">
+    <input type="text" id="lmodel" value="${esc(lc.model || "")}" placeholder="${t("模型（留空取第一个）", "model (first if empty)")}" style="min-width:12em">
+    <input type="text" id="lkey" value="${esc(lc.key || "")}" placeholder="${t("api key（可选）", "api key (optional)")}" style="min-width:10em">
+    <button class="act pri" id="lsave">${t("保存", "save")}</button>
+  </div>
+  <p class="mut sm" style="margin:.6em 0 0">${llmNote}${mergeNote}</p>
+</div>
+
+<div class="card">
   <h2>${t("维护中的自动组", "Maintained groups")}</h2>
   <table>
     <thead><tr><th>${t("模型 / 组 id", "model / group id")}</th><th>${t("成员", "members")}</th><th>${t("状态", "status")}</th><th></th></tr></thead>
@@ -637,6 +867,15 @@ const add = document.getElementById("add")
 if (add) add.onclick = () => {
   const v = document.getElementById("model").value.trim()
   if (v) go("add?model=" + encodeURIComponent(v))
+}
+const lsave = document.getElementById("lsave")
+if (lsave) lsave.onclick = () => {
+  const p = new URLSearchParams({
+    url: document.getElementById("lurl").value.trim(),
+    model: document.getElementById("lmodel").value.trim(),
+    key: document.getElementById("lkey").value.trim(),
+  })
+  go("llm?" + p.toString())
 }
 const bsave = document.getElementById("bsave")
 if (bsave) bsave.onclick = () => {

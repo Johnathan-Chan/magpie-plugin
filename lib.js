@@ -142,6 +142,30 @@ export function aliasKeys(providers, aliases, opts) {
   return out
 }
 
+// pickModel: 从策略模型的回复里取出它判定为同一模型的键。
+// 回复可能是纯 JSON，也可能带前后文（有的模型把答案放在 reasoning 里），
+// 所以按字段名找，再把不认识的键丢掉。
+export function pickModel(text, allKeys) {
+  const s = String(text || "")
+  const known = new Set(allKeys)
+  const km = /"keys"\s*:\s*\[([^\]]*)\]/.exec(s)
+  const keys = km ? [...km[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]).filter((k) => known.has(k)) : []
+  const nm = /"name"\s*:\s*"([^"]*)"/.exec(s)
+  return { name: nm ? nm[1].trim() : "", keys: [...new Set(keys)] }
+}
+
+// applyMerge: 定时同步时，策略模型对新键的判断 → 更新组的键与「已判否」列表。
+// 别名命中的键（known）永远保留；策略模型说同款的并进来；其余记进 rejected，
+// 下次同步不再重复问。
+export function applyMerge(llmKeys, known, candidates) {
+  const keys = [...new Set([...(known || []), ...(Array.isArray(llmKeys) ? llmKeys : [])])]
+  return {
+    keys,
+    rejected: (candidates || []).filter((k) => !keys.includes(k)),
+    added: keys.filter((k) => !(known || []).includes(k)),
+  }
+}
+
 const HOUR = 3600000
 
 // quotaTier: 一个 seat 落在需求里的第几档，越小越先用。
