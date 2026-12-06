@@ -48,5 +48,13 @@
   },
   "scripts": {
     "test": "node --test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Johnathan-Chan/magpie-auto-group.git"
+  },
+  "homepage": "https://github.com/Johnathan-Chan/magpie-auto-group",
+  "bugs": {
+    "url": "https://github.com/Johnathan-Chan/magpie-auto-group/issues"
   }
 }
