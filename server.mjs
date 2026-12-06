@@ -199,7 +199,8 @@ async function syncBili(state) {
   if (!target || !providers[target]) throw new Error("bili 配置里没有上游 " + (target || "(空)"))
 
   const before = providers[target].models || {}
-  const merged = {}
+  // 只增改：先铺开已有项，再覆盖本次同步到的（不删 bili 里用户自己加的模型）。
+  const merged = { ...before }
   for (const [k, v] of Object.entries(want)) merged[k] = { ...(before[k] || {}), ...v }
   providers[target].models = merged
 
