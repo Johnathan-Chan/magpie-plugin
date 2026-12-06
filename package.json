@@ -51,10 +51,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Johnathan-Chan/magpie-auto-group.git"
+    "url": "git+https://github.com/Johnathan-Chan/magpie-plugin.git"
   },
-  "homepage": "https://github.com/Johnathan-Chan/magpie-auto-group",
+  "homepage": "https://github.com/Johnathan-Chan/magpie-plugin",
   "bugs": {
-    "url": "https://github.com/Johnathan-Chan/magpie-auto-group/issues"
+    "url": "https://github.com/Johnathan-Chan/magpie-plugin/issues"
   }
 }

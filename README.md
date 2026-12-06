@@ -2,12 +2,12 @@
 
 magpie 的插件应用：一个「无限火力」路由策略 + 按模型名自动维护路由组 + billion-context（bili）模型表同步，自带配置页。
 
-在 magpie 的插件页里粘 `github:<owner>/<repo>` 即可安装（也可以 `magpie plugin add <本地路径>`）。
+在 magpie 的插件页里粘 `github:Johnathan-Chan/magpie-plugin` 即可安装（也可以 `magpie plugin add <本地路径>`）。
 
 ## 安装
 
 ```
-magpie plugin add github:<owner>/<repo>
+magpie plugin add github:Johnathan-Chan/magpie-plugin
 ```
 
 装好后插件页出现「自动路由组 / Auto Group」。页面里的「打开 magpie」跳到 3430 的路由组页。
