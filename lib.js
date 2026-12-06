@@ -166,6 +166,20 @@ export function applyMerge(llmKeys, known, candidates) {
   }
 }
 
+// digitsOf: 键里的版本数字（deepseek-v4-1-flash → 41，glm-5-3-flash → 53）。
+// 只用来判断「策略模型有没有把不同版本混成一组」，不参与匹配。
+export function digitsOf(key) {
+  return normKey(key).replace(/[^0-9]/g, "")
+}
+
+// sameVersion: 用户没写版本号时（只写 "glm"），策略模型给的键必须版本一致，
+// 否则它多半把 5.4 与 5.3 混了 —— 不建组，让用户补版本号。
+export function sameVersion(aliases, keys) {
+  const said = (aliases || []).some((a) => /[0-9]/.test(String(a)))
+  if (said) return true
+  return new Set((keys || []).map(digitsOf)).size <= 1
+}
+
 const HOUR = 3600000
 
 // quotaTier: 一个 seat 落在需求里的第几档，越小越先用。

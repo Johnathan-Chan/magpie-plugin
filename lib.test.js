@@ -1,7 +1,7 @@
 // 自检：node --test（不依赖 magpie，也不需要网络）。
 import test from "node:test"
 import assert from "node:assert/strict"
-import { aliasKeys, applyMerge, groupByModel, groupId, matchModel, modelKey, normKey, orderSeats, pickModel, quotaTier, splitAliases } from "./lib.js"
+import { aliasKeys, applyMerge, sameVersion, groupByModel, groupId, matchModel, modelKey, normKey, orderSeats, pickModel, quotaTier, splitAliases } from "./lib.js"
 
 const providers = [
   { id: "workbuddy", name: "WorkBuddy", models: [{ id: "deepseek-v4.1-flash", merge: "deepseek-v4-1-flash", context: 1000000 }] },
@@ -117,4 +117,10 @@ test("applyMerge 保留别名命中的键，新键判否进 rejected", () => {
   assert.deepEqual(m.keys, ["deepseek-v4-1-flash", "deepseekv41flash"])
   assert.deepEqual(m.added, ["deepseekv41flash"])
   assert.deepEqual(m.rejected, ["deepseekflash"])
+})
+
+test("sameVersion 只挡「用户没写版本号却混了多个版本」", () => {
+  assert.equal(sameVersion(["glm"], ["glm-5-4", "glm-5-3-flash"]), false)
+  assert.equal(sameVersion(["GLM 5.3 flash"], ["glm-5-4", "glm-5-3-flash"]), true)
+  assert.equal(sameVersion(["Deepseek v4.1 flash"], ["deepseek-v4-1-flash", "deepseek-v4-1-flash-1017"]), true)
 })

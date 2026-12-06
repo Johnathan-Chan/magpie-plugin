@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { aliasKeys, applyMerge, enabledModels, groupByModel, groupId, nearMiss, pickModel, splitAliases } from "./lib.js"
+import { aliasKeys, applyMerge, enabledModels, groupByModel, groupId, nearMiss, pickModel, sameVersion, splitAliases } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -292,7 +292,9 @@ async function resolveWanted(state, query, providers) {
       const out = await askModel(state, aliases, index)
       if (out && out.keys.length) {
         // 策略模型给的键并进来，别名命中的永远保留。
-        keys = [...new Set([...named, ...out.keys])]
+        const merged = [...new Set([...named, ...out.keys])]
+        // 用户没写版本号而它混了多个版本（"glm" → 5.4 + 5.3）：不建混版本的组。
+        keys = sameVersion(aliases, merged) ? merged : []
         name = out.name || ""
         if (state.lastLlm) state.lastLlm.keys = keys
       }
