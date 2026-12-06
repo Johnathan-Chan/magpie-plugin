@@ -1,7 +1,7 @@
 // 自检：node --test（不依赖 magpie，也不需要网络）。
 import test from "node:test"
 import assert from "node:assert/strict"
-import { groupByModel, groupId, matchModel, mergeKeys, modelKey, normKey, orderSeats, pickModel, quotaTier } from "./lib.js"
+import { applyMerge, groupByModel, groupId, matchModel, mergeKeys, modelKey, normKey, orderSeats, pickModel, quotaTier } from "./lib.js"
 
 const providers = [
   { id: "workbuddy", name: "WorkBuddy", models: [{ id: "deepseek-v4.1-flash", merge: "deepseek-v4-1-flash", context: 1000000 }] },
@@ -54,6 +54,23 @@ test("groupByModel 接受多个键，把策略模型判定为同一模型的供�
   assert.deepEqual(g.members.map((m) => m.provider).sort(), ["dumate", "loomy", "workbuddy"])
   assert.equal(g.key, "deepseek-v4-1-flash")
   assert.deepEqual(g.keys.sort(), ["deepseek-v4-1-flash", "deepseekv41flash"])
+})
+
+test("applyMerge 只并入策略模型判为同款的新键，其余记进 rejected 不再重问", () => {
+  const w = { q: "Deepseek v4.1 flash", keys: ["deepseek-v4-1-flash", "deepseekv41flash"] }
+  const candidates = ["deepseek-v4-1-flash-1017", "deepseekflash", "glm-5-3-flash"]
+  // 策略模型说 1017 也是同一模型：护栏按数字签名挡住（41 vs 411017）
+  let m = applyMerge(w.q, ["deepseek-v4-1-flash-1017"], w, candidates)
+  assert.deepEqual(m.added, [])
+  assert.deepEqual(m.keys, ["deepseek-v4-1-flash", "deepseekv41flash"])
+  assert.deepEqual(m.rejected.sort(), [...candidates].sort())
+
+  // 新供应商把同一个模型叫成 deepseek-v41-flash：数字一致，并进来
+  const w2 = { q: "Deepseek v4.1 flash", keys: ["deepseek-v4-1-flash"], rejected: ["glm-5-3-flash"] }
+  m = applyMerge(w2.q, ["deepseekv41flash"], w2, ["deepseekv41flash", "qwen3-8-flash"])
+  assert.deepEqual(m.added, ["deepseekv41flash"])
+  assert.deepEqual(m.keys, ["deepseek-v4-1-flash", "deepseekv41flash"])
+  assert.deepEqual(m.rejected.sort(), ["glm-5-3-flash", "qwen3-8-flash"])
 })
 
 test("pickModel 只认已知键，容忍前后文和 reasoning 里的答案", () => {

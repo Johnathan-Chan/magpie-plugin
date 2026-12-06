@@ -143,6 +143,20 @@ export function mergeKeys(query, llmKeys, named) {
   return [...new Set([...names, ...picked].filter((k) => sig(k) === want))]
 }
 
+// applyMerge: 定时同步时出现的新键 → 更新组的键与「已判否」列表。
+// 只保留策略模型判为同款、且过护栏的新键；其余记进 rejected，下次不再问。
+export function applyMerge(query, llmKeys, w, candidates) {
+  const known = w.keys || []
+  const rejected = w.rejected || []
+  const keys = mergeKeys(query, llmKeys, known)
+  const added = keys.filter((k) => !known.includes(k))
+  return {
+    keys,
+    rejected: [...new Set([...rejected, ...candidates.filter((k) => !keys.includes(k))])],
+    added,
+  }
+}
+
 // pickModel: 从策略模型的回复里取出它判定为同一模型的键。
 // 回复可能是纯 JSON，也可能带前后文（有的模型把答案放在 reasoning 里），
 // 所以按字段名找，再把不认识的键丢掉。

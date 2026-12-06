@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { enabledModels, groupByModel, groupId, matchModel, mergeKeys, normKey, pickModel } from "./lib.js"
+import { applyMerge, enabledModels, groupByModel, groupId, matchModel, mergeKeys, normKey, pickModel } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -273,7 +273,10 @@ async function resolveModel(state, query, providers) {
         if (state.lastLlm) state.lastLlm.keys = keys
         const idKey = keys.find((k) => named.includes(k)) || keys[0]
         // 名字留空就用第一个成员的显示名（syncGroups 里处理），d3 不回名字。
-        return { q, name: out.name || "", keys, id: groupId(idKey || out.keys[0]) }
+        // rejected 记下这次判为「不是同一个模型」的键，定时同步时不必重问。
+        // 护栏把键全滤空时不记：那是「用户名字太笼统」，不是「这些键都不是」。
+        const rejected = keys.length ? index.map((x) => x.key).filter((k) => !keys.includes(k)) : []
+        return { q, name: out.name || "", keys, id: groupId(idKey || out.keys[0]), rejected }
       }
     } catch (e) {
       state.lastLlm = { at: Date.now(), query: q, error: String((e && e.message) || e) }
@@ -283,6 +286,27 @@ async function resolveModel(state, query, providers) {
   // 否则只输 "glm" 会把 5.4 / 5.3 / 5.2 混成一组。
   const keys = mergeKeys(q, [], named)
   return { q, name: "", keys, id: groupId(keys.find((k) => named.includes(k)) || keys[0] || named[0] || normKey(q)) }
+}
+
+// mergeNewKeys: 定时同步时，网关里出现了组还没见过的键（新供应商/新模型），
+// 就只问这些新键 —— 和添加时同一套判断（策略模型 + mergeKeys 护栏）。
+// 问过且判为「不是」的键记进 rejected，下次不再重复问。
+async function mergeNewKeys(state, w, providers) {
+  if (!(state.llm && state.llm.url)) return
+  const known = new Set(w.keys)
+  const rejected = new Set(w.rejected || [])
+  const fresh = keyIndex(providers, { blacklist: state.blacklist }).filter(
+    (x) => !known.has(x.key) && !rejected.has(x.key)
+  )
+  if (!fresh.length) return
+  const q = w.q || w.keys[0]
+  const out = await askModel(state, q, fresh)
+  if (!out) return
+  // 策略模型答了「都不是」也算答了：全部记进 rejected，否则每轮同步都重问一遍。
+  const m = applyMerge(q, out.keys, w, fresh.map((x) => x.key))
+  w.keys = m.keys
+  w.rejected = m.rejected
+  if (m.added.length) w.mergedAt = Date.now()
 }
 
 // ---- 组维护（需求②③④） ---------------------------------------------------
@@ -309,7 +333,12 @@ async function syncGroups(state) {
   const existing = new Map(groups.map((g) => [g.id, g]))
   const added = [], updated = [], missing = []
 
+  let mergeError = ""
   for (const w of state.wanted) {
+    // 新供应商/新模型叫法：让策略模型只判这些新键，判为同款的并进组。
+    await mergeNewKeys(state, w, providers).catch((e) => {
+      mergeError = "策略模型 " + ((e && e.message) || e)
+    })
     const g = groupByModel(providers, w.keys, { blacklist: state.blacklist })
     if (!g) { missing.push(w.q || w.id); continue }
     const want = defaultGroup(g, state.groupDefaults)
@@ -333,7 +362,7 @@ async function syncGroups(state) {
     }
   }
 
-  state.lastSync = { at: Date.now(), wanted: state.wanted.length, added: added.length, updated: updated.length, missing }
+  state.lastSync = { at: Date.now(), wanted: state.wanted.length, added: added.length, updated: updated.length, missing, mergeError }
   saveState(state)
   return { added, updated, missing }
 }
@@ -754,7 +783,7 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
   </table>
   <div class="row" style="margin-top:.7em">
     <a class="act" href="sync">${t("立即同步", "sync now")}</a>
-    <span class="mut sm">${s ? t("上次 ", "last ") + new Date(s.at).toLocaleString() + t(" · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
+    <span class="mut sm">${s ? t("上次 ", "last ") + new Date(s.at).toLocaleString() + t(" · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : "") + (s.mergeError ? " · " + s.mergeError : ""), " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "") + (s.mergeError ? " · " + s.mergeError : "")) : t("还没同步过", "never synced")}</span>
   </div>
 </div>
 
