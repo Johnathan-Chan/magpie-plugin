@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { aliasKeys, applyMerge, enabledModels, groupByModel, groupId, nearMiss, pickModel, sameVersion, splitAliases } from "./lib.js"
+import { aliasKeys, applyMerge, enabledModels, groupByModel, groupId, modelKey, nearMiss, pickModel, sameVersion, splitAliases } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -42,7 +42,6 @@ function loadState() {
         const aliases = Array.isArray(w.aliases) ? w.aliases : [...new Set([...splitAliases(w.q), ...keys])]
         return { ...w, aliases, keys }
       }).filter((w) => w && w.keys.length),
-      blacklist: s.blacklist && typeof s.blacklist === "object" ? s.blacklist : {},
       bili: s.bili && typeof s.bili === "object" ? s.bili : {},
       llm: s.llm && typeof s.llm === "object" ? s.llm : {},
       groupDefaults: s.groupDefaults && typeof s.groupDefaults === "object" ? s.groupDefaults : {},
@@ -53,7 +52,7 @@ function loadState() {
       lastError: s.lastError || "",
     }
   } catch {
-    return { wanted: [], blacklist: {}, bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastMerge: null, lastError: "" }
+    return { wanted: [], bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastMerge: null, lastError: "" }
   }
 }
 
@@ -281,9 +280,9 @@ async function firstModel(base) {
 // 组 id 取第一个叫法命中的第一个键，所以把规范叫法写在最前面，id 就稳定。
 async function resolveWanted(state, query, providers) {
   const aliases = splitAliases(query)
-  const opts = { blacklist: state.blacklist }
-  const named = aliasKeys(providers, aliases, opts)
-  const index = keyIndex(providers, opts)
+  // 新加的组还没有排除名单；排除只在已建的组上生效。
+  const named = aliasKeys(providers, aliases, {})
+  const index = keyIndex(providers, {})
   const allKeys = index.map((x) => x.key)
   let keys = named
   let name = ""
@@ -311,7 +310,7 @@ async function resolveWanted(state, query, providers) {
 // 只把这些新键交给策略模型判断，判为同款的并进组；判为不是的记进 rejected。
 async function mergeNewKeys(state, w, providers) {
   if (!(state.llm && state.llm.url)) return
-  const opts = { blacklist: state.blacklist }
+  const opts = { blacklist: w.exclude || {} }
   const index = keyIndex(providers, opts)
   const known = new Set(w.keys || [])
   const rejected = new Set(w.rejected || [])
@@ -351,9 +350,10 @@ async function syncGroups(state) {
   const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
   const existing = new Map(groups.map((g) => [g.id, g]))
   const added = [], updated = [], missing = []
-  const opts = { blacklist: state.blacklist }
 
   for (const w of state.wanted) {
+    // 排除是按组配的：每个组的模型不同，要排除的供应商也不同。
+    const opts = { blacklist: w.exclude || {} }
     // 每轮都按别名重新匹配：新供应商只要叫法命中其中一个别名，就自动进组。
     const aliased = aliasKeys(providers, w.aliases || splitAliases(w.q), opts)
     if (aliased.length) w.keys = [...new Set([...w.keys, ...aliased])]
@@ -370,15 +370,18 @@ async function syncGroups(state) {
       added.push(want.id)
       continue
     }
-    // 后续新增的供应商自动追加；已有成员（含 :high 之类的档位后缀）原样保留。
+    // 后续新增的供应商自动追加；已有成员（含 :high 之类的档位后缀）原样保留，
+    // 但被这个组排除的供应商要从成员里拿掉 —— 否则「排除」对已建的组没有作用。
+    const excluded = (m) => (w.exclude || {})[String(m).split("/")[0]] === true
     const haveMembers = new Set((have.members || []).map((m) => String(m).replace(/:[a-z]+$/, "")))
+    const keep = (have.members || []).filter((m) => !excluded(m))
     const add = want.members.filter((m) => !haveMembers.has(m))
-    if (add.length) {
+    if (add.length || keep.length !== (have.members || []).length) {
       await web("/api/groups/save", {
         method: "POST",
-        body: JSON.stringify({ ...want, name: have.name || want.name, members: [...(have.members || []), ...add] }),
+        body: JSON.stringify({ ...want, name: have.name || want.name, members: [...keep, ...add] }),
       })
-      updated.push({ id: want.id, added: add })
+      updated.push({ id: want.id, added: add, removed: (have.members || []).length - keep.length })
     }
   }
 
@@ -496,13 +499,27 @@ function json(res, code, v) {
   send(res, code, JSON.stringify(v), "application/json; charset=utf-8")
 }
 
+// candidatesOf: 一个组可选的供应商（提供该组任一模型键的那些），
+// 已排除的也列出来，页面上才能恢复。
+function candidatesOf(providers, keys, exclude) {
+  const want = new Set(keys || [])
+  const out = []
+  for (const p of providers || []) {
+    if (!p || !p.id || p.off === true) continue
+    const m = (p.models || []).find((x) => x && x.on !== false && want.has(modelKey(x)))
+    if (!m) continue
+    out.push({ id: p.id, name: p.name || p.id, model: m.id, excluded: (exclude || {})[p.id] === true })
+  }
+  return out
+}
+
 async function snapshot(state) {
   const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
-  const opts = { blacklist: state.blacklist }
   const found = []
   for (const w of state.wanted) {
+    const opts = { blacklist: w.exclude || {} }
     // 显示用别名 + 策略模型并进来的键，跟 syncGroups 的成员保持一致。
-    const keys = [...new Set([...(w.keys || []), ...aliasKeys(providers, w.aliases || splitAliases(w.q), opts)])]
+    const keys = [...new Set([...(w.keys || []), ...aliasKeys(providers, w.aliases || splitAliases(w.q), {})])]
     const g = groupByModel(providers, keys, opts)
     const have = groups.find((x) => x.id === w.id)
     found.push({
@@ -515,6 +532,8 @@ async function snapshot(state) {
       exists: !!have,
       groupMembers: have ? (have.members || []).length : 0,
       routing: have ? have.routing : "",
+      // 这个组能选来排除的供应商：提供它的模型（哪怕已被排除，也列出来好恢复）。
+      candidates: candidatesOf(providers, keys, w.exclude || {}),
     })
   }
   return {
@@ -522,17 +541,9 @@ async function snapshot(state) {
     routing: ROUTING,
     web: webBase(),
     gateway: gatewayBase(),
-    providers: providers.map((p) => ({
-      id: p.id,
-      name: p.name || p.id,
-      off: p.off === true,
-      models: (p.models || []).filter((m) => m.on !== false).length,
-      blocked: state.blacklist[p.id] === true,
-    })),
     found,
     state: {
       wanted: state.wanted,
-      blacklist: state.blacklist,
       bili: state.bili,
       groupDefaults: state.groupDefaults,
       lastSync: state.lastSync,
@@ -590,7 +601,7 @@ async function handle(req, res, port) {
         return back(res)
       }
       // 没命中时把网关里相近的键列出来，用户照着补一个 | 叫法就能建组。
-      const near = nearMiss(providers, w.aliases[0] || "", { blacklist: state.blacklist }).slice(0, 8)
+      const near = nearMiss(providers, w.aliases[0] || "", {}).slice(0, 8)
       return back(
         res,
         "没找到模型 " + (q.get("model") || "") + (near.length ? "。网关里相近的有：" + near.join("、") + "（用 | 把要的写上）" : "，网关里没有相近的键")
@@ -599,7 +610,6 @@ async function handle(req, res, port) {
     if (p === "/remove") {
       const state = loadState()
       const id = String(q.get("id") || "")
-      if (q.get("yes") !== "1") return send(res, 200, confirmHTML(id, q), "text/html; charset=utf-8")
       await deleteGroup(state, id)
       return back(res)
     }
@@ -608,12 +618,16 @@ async function handle(req, res, port) {
       await syncGroups(state)
       return back(res)
     }
-    if (p === "/blacklist") {
+    if (p === "/exclude") {
       const state = loadState()
+      const w = state.wanted.find((x) => x.id === String(q.get("group") || ""))
+      if (!w) return back(res, "no group " + (q.get("group") || ""))
       const id = String(q.get("provider") || "")
-      if (q.get("on") === "1") state.blacklist[id] = true
-      else delete state.blacklist[id]
+      w.exclude = w.exclude || {}
+      if (q.get("on") === "1") w.exclude[id] = true
+      else delete w.exclude[id]
       saveState(state)
+      await syncGroups(state)
       return back(res)
     }
     if (p === "/bili") {
@@ -663,27 +677,14 @@ async function handle(req, res, port) {
   }
 }
 
-// 沙盒 frame 没有 allow-modals，confirm() 直接返回 false，只能自己画确认页。
-function confirmHTML(id, q) {
-  const zh = String(q.get("lang") || "zh").startsWith("zh")
-  const t = (a, b) => (zh ? a : b)
-  return `<!doctype html><html lang="${zh ? "zh" : "en"}"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>${t("删除自动组", "Delete group")}</title>
-<style>body{margin:0;padding:1.2em;font:14px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif;color-scheme:light dark}
-a{display:inline-block;margin-right:.6em;padding:.25em .8em;border:1px solid currentColor;border-radius:6px;text-decoration:none;color:inherit}
-a.pri{background:#2563eb;border-color:#2563eb;color:#fff}a.danger{color:#b91c1c}</style></head>
-<body><p>${t("删除路由组", "Delete routing group")} <code>${esc(id)}</code>？<br>
-<span style="opacity:.7">${t("删除后不再自动维护它。", "It will no longer be maintained automatically.")}</span></p>
-<p><a class="danger" href="remove?id=${encodeURIComponent(id)}&yes=1">${t("删除", "delete")}</a><a href="./">${t("取消", "cancel")}</a></p>
-</body></html>`
-}
-
 function back(res, err) {
   res.writeHead(303, { location: err ? "./?err=" + encodeURIComponent(err) : "./", "cache-control": "no-store" })
   res.end()
 }
 
 let server = null
+export const _internal = { pageHTML, snapshot, candidatesOf, syncGroups, resolveWanted }
+
 export async function startServer(opts) {
   const o = opts || {}
   if (server) return server.address().port
@@ -718,33 +719,49 @@ function pageHTML(d, q) {
   const lm = d.state.lastLlm
   const lg = d.state.lastMerge
   const lc = d.state.llm || {}
-  const codes = (list) => (list || []).map((k) => `<code>${esc(k)}</code>`).join(" + ")
+  const codes = (list) => (list || []).map((k) => `<code>${esc(k)}</code>`).join(" ")
+  const when = (ms) => new Date(ms).toLocaleString()
+
   const llmNote = !lm
-    ? t("还没用过策略模型", "strategy model not used yet")
+    ? `<span class="mut">${t("还没用过策略模型", "strategy model not used yet")}</span>`
     : lm.error
-      ? t("上次失败 ", "last failed ") + new Date(lm.at).toLocaleString() + ` · ${esc(lm.query || "")} · ${esc(lm.error)}`
-      : t("上次 ", "last ") + new Date(lm.at).toLocaleString() + ` · ${esc(lm.kind)} ${esc(lm.model || "")} · ${esc(lm.query || "")} → ` + (codes(lm.keys) || t("没有同款", "none"))
+      ? `<span class="bad">${t("上次失败", "last failed")} ${when(lm.at)} · ${esc(lm.query || "")} · ${esc(lm.error)}</span>`
+      : `${t("上次", "last")} ${when(lm.at)} · <code>${esc(lm.kind)}</code> ${esc(lm.model || "")} · ${esc(lm.query || "")} → ${codes(lm.keys) || `<span class="mut">${t("没有同款", "none")}</span>`}`
   const mergeNote = lg
-    ? `<br>` + t("定时同步最近一次检查 ", "last background check ") + new Date(lg.at).toLocaleString() + ` · ${esc(lg.query || "")} · ` + t("查了 " + lg.checked + " 个新键", "checked " + lg.checked + " new keys") + " → " + (codes(lg.added) || t("没有新的同款模型", "no new matches"))
+    ? `${t("定时检查", "background check")} ${when(lg.at)} · ${esc(lg.query || "")} · ${t("查了 " + lg.checked + " 个新键", "checked " + lg.checked + " new keys")} → ${codes(lg.added) || `<span class="mut">${t("没有新的同款模型", "no new matches")}</span>`}`
     : ""
 
-  const providerRows = d.providers.map((p) =>
-    `<tr><td><a class="act${p.blocked ? "" : " on"}" href="blacklist?provider=${encodeURIComponent(p.id)}&on=${p.blocked ? 0 : 1}">${p.blocked ? t("加入", "join") : t("排除", "exclude")}</a></td>` +
-    `<td>${esc(p.name)}${p.off ? ` <span class="pill">${t("已关闭", "off")}</span>` : ""}</td>` +
-    `<td class="num">${p.models}</td></tr>`
-  ).join("")
-
-  const foundRows = d.found.length
-    ? d.found.map((f) =>
-      `<tr><td>${esc(f.name)}<div class="mut sm"><code>${esc(f.id)}</code></div>` +
-      (f.aliases && f.aliases.length > 1 ? `<div class="mut sm">${t("叫法 ", "names ")}${f.aliases.map((k) => `<code>${esc(k)}</code>`).join(" + ")}</div>` : "") +
-      `</td>` +
-      `<td>${f.members.length ? f.members.map((m) => `<code class="blk">${esc(m)}</code>`).join("") : `<span class="mut">${t("当前没有 2 个以上已启用供应商提供它", "no longer offered by 2+ enabled providers")}</span>`}</td>` +
-      `<td>${f.exists ? `<span class="pill ok">${t("已建", "built")}</span> <span class="mut sm">${f.groupMembers} ${t("成员", "members")}</span>` : `<span class="pill warn">${t("待建", "pending")}</span>`}</td>` +
-      `<td class="right"><a class="act" href="open">${t("打开 magpie", "open magpie")}</a> ` +
-      `<a class="act danger" href="remove?id=${encodeURIComponent(f.id)}">${t("删除", "delete")}</a></td></tr>`
-    ).join("")
-    : `<tr><td colspan="4" class="mut">${t("还没有维护任何模型。在上面输入模型名添加。", "Nothing maintained yet. Add a model name above.")}</td></tr>`
+  const groupCards = d.found.length
+    ? d.found.map((f) => {
+      const cands = f.candidates || []
+      const excluded = cands.filter((c) => c.excluded)
+      const candRows = cands.map((c) =>
+        `<div class="cand${c.excluded ? " off" : ""}">` +
+        `<div class="cand-main"><span class="pname">${esc(c.name)}</span>${c.model ? `<code>${esc(c.model)}</code>` : ""}</div>` +
+        `<a class="act sm${c.excluded ? "" : " on"}" href="exclude?group=${encodeURIComponent(f.id)}&provider=${encodeURIComponent(c.id)}&on=${c.excluded ? 0 : 1}">${c.excluded ? t("恢复", "restore") : t("排除", "exclude")}</a>` +
+        `</div>`
+      ).join("")
+      return `<section class="card group">
+  <div class="ghead">
+    <div class="gtitle"><span class="gname">${esc(f.name)}</span>
+      ${f.exists ? `<span class="pill ok">${t("已建", "built")}</span>` : `<span class="pill warn">${t("待建", "pending")}</span>`}
+      <span class="pill">${f.members.length} ${t("个成员", "members")}</span>
+      ${excluded.length ? `<span class="pill warn">${t("排除 " + excluded.length, excluded.length + " excluded")}</span>` : ""}
+    </div>
+    <div class="gactions">
+      <a class="act" href="open">${t("打开 magpie", "open magpie")}</a>
+      <button class="act danger" data-del="${esc(f.id)}" data-name="${esc(f.name)}">${t("删除", "delete")}</button>
+    </div>
+  </div>
+  <div class="gmeta"><code>${esc(f.id)}</code>${f.aliases && f.aliases.length > 1 ? ` · ${t("叫法", "names")} ${codes(f.aliases)}` : ""}</div>
+  <div class="chips">${f.members.length ? f.members.map((m) => `<span class="chip">${esc(m)}</span>`).join("") : `<span class="mut sm">${t("当前没有 2 个以上已启用供应商提供它", "no longer offered by 2+ enabled providers")}</span>`}</div>
+  <details class="excl"${excluded.length ? " open" : ""}>
+    <summary>${t("排除供应商", "exclude providers")}<span class="mut sm"> · ${t("这个组不用的供应商", "providers this group should not use")}</span></summary>
+    <div class="cands">${candRows || `<div class="mut sm">${t("没有可选的供应商", "no providers to choose")}</div>`}</div>
+  </details>
+</section>`
+    }).join("")
+    : `<div class="card empty">${t("还没有维护任何模型。在上面输入模型名添加。", "Nothing maintained yet. Add a model name above.")}</div>`
 
   return `<!doctype html>
 <html lang="${lang}"${theme ? ` data-theme="${theme}"` : ""}>
@@ -753,126 +770,189 @@ function pageHTML(d, q) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${t("自动路由组", "Auto Group")}</title>
 <style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#1b1b1b;--mut:#6b7280;--bd:#e5e7eb;--card:#fafafa;--pri:#2563eb;--ok:#15803d;--warn:#a16207;--err:#b91c1c}
-@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--mut:#9aa0a6;--bd:#2c3036;--card:#1c1f24;--pri:#5b8dff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}}
-[data-theme=dark]{--bg:#16181c;--fg:#e8eaed;--mut:#9aa0a6;--bd:#2c3036;--card:#1c1f24;--pri:#5b8dff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}
-[data-theme=light]{--bg:#fff;--fg:#1b1b1b;--mut:#6b7280;--bd:#e5e7eb;--card:#fafafa;--pri:#2563eb;--ok:#15803d;--warn:#a16207;--err:#b91c1c}
+:root{color-scheme:light dark;--bg:#fff;--fg:#1b1b1b;--mut:#6b7280;--bd:#e5e7eb;--card:#fafafa;--sunk:#f3f4f6;--pri:#2563eb;--ok:#15803d;--warn:#a16207;--err:#b91c1c;--r:10px}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--mut:#9aa0a6;--bd:#2c3036;--card:#1c1f24;--sunk:#232730;--pri:#5b8dff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}}
+[data-theme=dark]{--bg:#16181c;--fg:#e8eaed;--mut:#9aa0a6;--bd:#2c3036;--card:#1c1f24;--sunk:#232730;--pri:#5b8dff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}
+[data-theme=light]{--bg:#fff;--fg:#1b1b1b;--mut:#6b7280;--bd:#e5e7eb;--card:#fafafa;--sunk:#f3f4f6;--pri:#2563eb;--ok:#15803d;--warn:#a16207;--err:#b91c1c}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif}
-header{display:flex;gap:.75em;align-items:baseline;flex-wrap:wrap;padding:.8em 1em;border-bottom:1px solid var(--bd)}
-h1{font-size:15px;margin:0;font-weight:650}
-h2{font-size:13px;margin:0 0 .6em;font-weight:600}
-main{padding:1em;max-width:64em}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:.9em 1em;margin-bottom:.9em}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:.4em .45em;border-bottom:1px solid var(--bd);vertical-align:top}
-th{color:var(--mut);font-weight:500;font-size:12px}
-tr:last-child td{border-bottom:0}
-.num{text-align:right;font-variant-numeric:tabular-nums}
-.right{text-align:right;white-space:nowrap}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif}
+header{position:sticky;top:0;z-index:5;display:flex;gap:.75em;align-items:center;flex-wrap:wrap;padding:.85em 1.15em;background:var(--bg);border-bottom:1px solid var(--bd)}
+h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.01em}
+h2{font-size:13px;margin:0;font-weight:600}
+main{padding:1.1em;max-width:62em;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:var(--r);padding:1em 1.1em;margin-bottom:.9em}
+.card>h2{margin-bottom:.15em}
+.card>.lead{color:var(--mut);font-size:12.5px;margin:.2em 0 .9em;max-width:52em}
+.stack{display:flex;flex-direction:column;gap:.55em}
+.row{display:flex;gap:.55em;align-items:center;flex-wrap:wrap}
+.field{display:flex;flex-direction:column;gap:.25em}
+.field label{font-size:11.5px;color:var(--mut)}
+input[type=text],input[type=number]{font:inherit;font-size:13px;padding:.42em .6em;border:1px solid var(--bd);border-radius:7px;background:var(--bg);color:var(--fg);width:100%}
+input:focus-visible{outline:2px solid color-mix(in oklab,var(--pri) 45%,transparent);outline-offset:1px}
+input[type=text]{min-width:0}
+.grow{flex:1 1 16em}
+.grid3{display:grid;grid-template-columns:1.4fr 1fr 1fr auto;gap:.6em;align-items:end}
+@media (max-width:640px){.grid3{grid-template-columns:1fr}}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-code.blk{display:inline-block;background:var(--bg);border:1px solid var(--bd);border-radius:5px;padding:.05em .35em;margin:.1em .2em .1em 0}
 .mut{color:var(--mut)}
 .sm{font-size:12px}
-.act{display:inline-block;font:inherit;font-size:12px;padding:.2em .6em;border:1px solid var(--bd);background:var(--bg);color:var(--fg);border-radius:6px;text-decoration:none;cursor:pointer}
-.act.on{border-color:var(--pri);color:var(--pri)}
+.bad{color:var(--err);font-size:12px}
+.act{display:inline-flex;align-items:center;gap:.35em;font:inherit;font-size:12.5px;line-height:1.2;padding:.36em .75em;border:1px solid var(--bd);background:var(--bg);color:var(--fg);border-radius:7px;text-decoration:none;cursor:pointer;white-space:nowrap;transition:background .12s,border-color .12s}
+.act:hover{border-color:color-mix(in oklab,var(--pri) 45%,var(--bd))}
+.act.on{border-color:color-mix(in oklab,var(--pri) 55%,var(--bd));color:var(--pri)}
 .act.pri{background:var(--pri);border-color:var(--pri);color:#fff}
-.act.danger{color:var(--err);border-color:color-mix(in oklab,var(--err) 40%,var(--bd))}
-.pill{display:inline-block;font-size:11px;padding:.05em .45em;border-radius:999px;border:1px solid var(--bd);color:var(--mut)}
-.pill.ok{border-color:var(--ok);color:var(--ok)}
-.pill.warn{border-color:var(--warn);color:var(--warn)}
-.row{display:flex;gap:.5em;align-items:center;flex-wrap:wrap;margin:.3em 0}
-input[type=text],input[type=number],select{font:inherit;font-size:13px;padding:.3em .45em;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
-input[type=text]{min-width:16em}
-.err{color:var(--err);font-size:12px;margin:.4em 0 0}
-dl{display:grid;grid-template-columns:auto 1fr;gap:.25em .8em;margin:0;font-size:13px}
-dt{color:var(--mut)}
+.act.pri:hover{filter:brightness(1.06)}
+.act.danger{color:var(--err);border-color:color-mix(in oklab,var(--err) 35%,var(--bd))}
+.act.danger:hover{background:color-mix(in oklab,var(--err) 10%,transparent)}
+.act[disabled]{opacity:.55;cursor:progress}
+.pill{display:inline-block;font-size:11px;line-height:1.5;padding:.06em .5em;border-radius:999px;border:1px solid var(--bd);color:var(--mut);white-space:nowrap}
+.pill.ok{border-color:color-mix(in oklab,var(--ok) 50%,var(--bd));color:var(--ok)}
+.pill.warn{border-color:color-mix(in oklab,var(--warn) 50%,var(--bd));color:var(--warn)}
+.group .ghead{display:flex;gap:.6em;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.gtitle{display:flex;gap:.45em;align-items:center;flex-wrap:wrap;min-width:0}
+.gname{font-size:14px;font-weight:650}
+.gactions{display:flex;gap:.4em;flex-wrap:wrap}
+.gmeta{color:var(--mut);font-size:12px;margin:.35em 0 .7em;word-break:break-all}
+.chips{display:flex;flex-wrap:wrap;gap:.35em}
+.chip{display:inline-block;background:var(--sunk);border:1px solid var(--bd);border-radius:6px;padding:.14em .5em;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+details.excl{margin-top:.85em;border-top:1px dashed var(--bd);padding-top:.55em}
+details.excl>summary{cursor:pointer;font-size:12.5px;font-weight:550;list-style:none;display:flex;align-items:center;gap:.4em}
+details.excl>summary::-webkit-details-marker{display:none}
+details.excl>summary::before{content:"▸";color:var(--mut);font-size:11px}
+details.excl[open]>summary::before{content:"▾"}
+.cands{display:grid;grid-template-columns:repeat(auto-fill,minmax(19em,1fr));gap:.45em;margin-top:.6em}
+.cand{display:flex;align-items:center;justify-content:space-between;gap:.6em;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:.45em .6em}
+.cand.off{opacity:.62;border-style:dashed}
+.cand-main{display:flex;flex-direction:column;gap:.1em;min-width:0}
+.cand-main code{color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pname{font-size:12.5px;font-weight:550}
+.empty{color:var(--mut);text-align:center;padding:1.6em 1em}
+.foot{display:flex;gap:.5em;align-items:center;flex-wrap:wrap;margin-top:.9em}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.3em 1em;margin:0;font-size:12.5px}
+dt{color:var(--mut);white-space:nowrap}
 dd{margin:0}
+details.help{margin-top:.7em}
+details.help>summary{cursor:pointer;font-size:12px;color:var(--mut);list-style:none}
+details.help>summary::before{content:"▸ "}
+details.help[open]>summary::before{content:"▾ "}
+/* 处理中的遮罩：按钮点下去立刻有反馈，导航慢也不会像没反应。 */
+#busy{position:fixed;inset:0;z-index:50;display:none;align-items:center;justify-content:center;background:color-mix(in oklab,var(--bg) 72%,transparent);backdrop-filter:blur(1.5px)}
+#busy.on{display:flex}
+#busy .box{display:flex;align-items:center;gap:.7em;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:.9em 1.2em;box-shadow:0 8px 30px rgba(0,0,0,.12);font-size:13px}
+.spin{width:16px;height:16px;border:2px solid var(--bd);border-top-color:var(--pri);border-radius:50%;animation:sp .7s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+/* 删除确认：沙盒 frame 没有 allow-modals，confirm() 恒 false，所以自己画。 */
+dialog{border:1px solid var(--bd);border-radius:12px;background:var(--card);color:var(--fg);padding:0;max-width:26em;width:calc(100% - 2em)}
+dialog::backdrop{background:rgba(0,0,0,.35)}
+.dlg{padding:1.1em 1.2em}
+.dlg h3{margin:0 0 .4em;font-size:14px}
+.dlg p{margin:0 0 1em;font-size:12.5px;color:var(--mut);word-break:break-all}
+.dlg .row{justify-content:flex-end}
 </style>
 </head>
 <body>
 <header>
   <h1>${t("自动路由组", "Auto Group")}</h1>
-  <span class="mut sm">v${esc(d.version)} · <code>${esc(d.routing)}</code></span>
+  <span class="mut sm">v${esc(d.version)}</span>
+  <span class="pill"><code>${esc(d.routing)}</code></span>
 </header>
 <main>
-${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
+${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
 
-<div class="card">
-  <h2>${t("按模型名建组", "Group by model name")}</h2>
-  <p class="mut sm" style="margin:0 0 .6em">${t("输入模型名，把所有已启用供应商里提供它的自动建成一个路由组；之后新增的供应商会自动追加。", "Enter a model name: every enabled provider offering it becomes one routing group, and providers added later join automatically.")}</p>
-  <p class="mut sm" style="margin:0 0 .6em">${t("同一模型不同供应商叫法不一样时，用 | 把几种叫法都写上，例如 <code>deepseek-v4.1-flash | deepseek-v41-flash</code>；命中任何一个叫法的供应商都会进同一个组。组 id 取第一个叫法，所以把最常见的写在最前面。", "When vendors name the same model differently, write each name separated by |, e.g. <code>deepseek-v4.1-flash | deepseek-v41-flash</code>; a provider matching any of them joins the same group. The group id comes from the first name, so put the usual one first.")}</p>
+<section class="card">
+  <h2>${t("添加模型", "Add a model")}</h2>
+  <p class="lead">${t("输入模型名，把所有已启用供应商里提供它的自动建成一个路由组；之后新增的供应商会自动追加。", "Enter a model name: every enabled provider offering it becomes one routing group, and providers added later join automatically.")}</p>
   <div class="row">
-    <input type="text" id="model" placeholder="${t("模型名，多个用 | 分开", "model names, separated by |")}" autocomplete="off" style="min-width:24em">
+    <input type="text" id="model" class="grow" placeholder="${t("模型名，多个用 | 分开", "model names, separated by |")}" autocomplete="off">
     <button class="act pri" id="add">${t("添加并建组", "add & build")}</button>
   </div>
-</div>
+  <details class="help"><summary>${t("同一模型不同叫法怎么写", "how to write different vendor names")}</summary>
+    <p class="mut sm" style="margin:.4em 0 0">${t("用 | 把几种叫法都写上，例如 <code>deepseek-v4.1-flash | deepseek-v41-flash</code>；命中任何一个叫法的供应商都会进同一个组。组 id 取第一个叫法，所以把最常见的写在最前面。", "Write each name separated by |, e.g. <code>deepseek-v4.1-flash | deepseek-v41-flash</code>; a provider matching any of them joins the same group. The group id comes from the first name, so put the usual one first.")}</p>
+  </details>
+</section>
 
-<div class="card">
+<section class="card">
+  <h2>${t("维护中的自动组", "Maintained groups")}</h2>
+  <p class="lead">${t("每个组可以单独排除供应商：这个模型在不同供应商里要排查掉的不一样。排除只影响这个组，不会关闭供应商。", "Each group excludes providers on its own: what to skip differs per model. Excluding only affects this group; the provider itself stays on.")}</p>
+  <div class="stack">${groupCards}</div>
+  <div class="foot">
+    <a class="act" href="sync">${t("立即同步", "sync now")}</a>
+    <span class="mut sm">${s ? t("上次 " + when(s.at) + " · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), "last " + when(s.at) + " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
+  </div>
+</section>
+
+<section class="card">
   <h2>${t("策略模型（可选）", "Strategy model (optional)")}</h2>
-  <p class="mut sm" style="margin:0 0 .6em">${t("配上之后，上面写的每个叫法都会和网关里所有模型键一起交给它判断，由它决定哪些键是同一个底层模型；没配就只用名称匹配。支持 d3（如 <code>http://192.168.1.115:4101</code>）与 OpenAI 兼容（如 <code>http://192.168.1.115:4102/v1</code>），地址可省 /v1。", "When set, every name above is judged against all gateway model keys by this model, which decides which keys are the same underlying model; without it only name matching is used. Works with d3 (e.g. <code>http://192.168.1.115:4101</code>) and OpenAI-compatible endpoints (e.g. <code>http://192.168.1.115:4102/v1</code>); /v1 may be omitted.")}</p>
-  <div class="row">
-    <input type="text" id="lurl" value="${esc(lc.url || "")}" placeholder="http://192.168.1.115:4101">
-    <input type="text" id="lmodel" value="${esc(lc.model || "")}" placeholder="${t("模型（留空取第一个）", "model (first if empty)")}" style="min-width:12em">
-    <input type="text" id="lkey" value="${esc(lc.key || "")}" placeholder="${t("api key（可选）", "api key (optional)")}" style="min-width:10em">
+  <p class="lead">${t("配上之后，上面写的每个叫法都会和网关里所有模型键一起交给它判断，由它决定哪些键是同一个底层模型；没配就只用名称匹配。支持 d3（如 <code>http://192.168.1.115:4101</code>）与 OpenAI 兼容（如 <code>http://192.168.1.115:4102/v1</code>），地址可省 /v1。", "When set, every name above is judged against all gateway model keys by this model, which decides which keys are the same underlying model; without it only name matching is used. Works with d3 (e.g. <code>http://192.168.1.115:4101</code>) and OpenAI-compatible endpoints (e.g. <code>http://192.168.1.115:4102/v1</code>); /v1 may be omitted.")}</p>
+  <div class="grid3">
+    <div class="field"><label>${t("地址", "address")}</label><input type="text" id="lurl" value="${esc(lc.url || "")}" placeholder="http://192.168.1.115:4101"></div>
+    <div class="field"><label>${t("模型（留空取第一个）", "model (first if empty)")}</label><input type="text" id="lmodel" value="${esc(lc.model || "")}"></div>
+    <div class="field"><label>${t("api key（可选）", "api key (optional)")}</label><input type="text" id="lkey" value="${esc(lc.key || "")}"></div>
     <button class="act pri" id="lsave">${t("保存", "save")}</button>
   </div>
-  <p class="mut sm" style="margin:.6em 0 0">${llmNote}${mergeNote}</p>
-</div>
+  <p class="mut sm" style="margin:.8em 0 0">${llmNote}${mergeNote ? `<br>${mergeNote}` : ""}</p>
+</section>
 
-<div class="card">
-  <h2>${t("维护中的自动组", "Maintained groups")}</h2>
-  <table>
-    <thead><tr><th>${t("模型 / 组 id", "model / group id")}</th><th>${t("成员", "members")}</th><th>${t("状态", "status")}</th><th></th></tr></thead>
-    <tbody>${foundRows}</tbody>
-  </table>
-  <div class="row" style="margin-top:.7em">
-    <a class="act" href="sync">${t("立即同步", "sync now")}</a>
-    <span class="mut sm">${s ? t("上次 ", "last ") + new Date(s.at).toLocaleString() + t(" · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
-  </div>
-</div>
-
-<div class="card">
-  <h2>${t("供应商黑名单", "Provider blacklist")}</h2>
-  <p class="mut sm" style="margin:0 0 .6em">${t("被排除的供应商不会被自动加进任何组（不会关闭该供应商）。", "Excluded providers never join a group automatically (the provider itself stays on).")}</p>
-  <table>
-    <thead><tr><th></th><th>${t("供应商", "provider")}</th><th class="num">${t("模型", "models")}</th></tr></thead>
-    <tbody>${providerRows}</tbody>
-  </table>
-</div>
-
-<div class="card">
+<section class="card">
   <h2>billion-context ${t("同步", "sync")}</h2>
-  <div class="row">
-    <input type="text" id="burl" value="${esc(b.url || "")}" placeholder="http://192.168.1.118:8788">
-    <input type="text" id="bup" value="${esc(b.upstream || "")}" placeholder="${t("上游键（留空取第一个）", "upstream key (first if empty)")}" style="min-width:14em">
-    <label class="mut sm">${t("间隔秒", "every")} <input type="number" id="bevery" min="30" step="30" value="${Number(b.everySeconds) || 300}" style="width:5.5em"></label>
-    <label class="mut sm"><input type="checkbox" id="bon"${b.on ? " checked" : ""}> ${t("定时同步", "on a timer")}</label>
+  <p class="lead">${t("把 magpie 的 /v1/models 合并进 bili 该上游的 models 表（不删已有项），随后调用 /__bili/config/reload。", "Merges magpie's /v1/models into that bili upstream's model table (nothing existing is removed), then calls /__bili/config/reload.")}</p>
+  <div class="grid3">
+    <div class="field"><label>${t("bili 地址", "bili address")}</label><input type="text" id="burl" value="${esc(b.url || "")}" placeholder="http://192.168.1.118:8788"></div>
+    <div class="field"><label>${t("上游键（留空取第一个）", "upstream key (first if empty)")}</label><input type="text" id="bup" value="${esc(b.upstream || "")}"></div>
+    <div class="field"><label>${t("间隔秒", "every (s)")}</label><input type="number" id="bevery" min="30" step="30" value="${Number(b.everySeconds) || 300}"></div>
     <button class="act pri" id="bsave">${t("保存", "save")}</button>
-    <a class="act" href="bili/sync">${t("立即同步一次", "sync once")}</a>
   </div>
-  <p class="mut sm" style="margin:.6em 0 0">${t("把 magpie 的 /v1/models 合并进 bili 该上游的 models 表（不删已有项），随后调用 /__bili/config/reload。", "Merges magpie's /v1/models into that bili upstream's model table (nothing existing is removed), then calls /__bili/config/reload.")}</p>
-  <p class="mut sm" style="margin:.3em 0 0">${lb ? t("上次 ", "last ") + new Date(lb.at).toLocaleString() + ` · ${esc(lb.upstream)} · ${lb.models} ${t("个模型", "models")} (+${lb.added} / -${lb.removed})` : t("还没同步过", "never synced")}</p>
-</div>
+  <div class="foot">
+    <label class="mut sm"><input type="checkbox" id="bon"${b.on ? " checked" : ""}> ${t("定时同步", "on a timer")}</label>
+    <a class="act" href="bili/sync">${t("立即同步一次", "sync once")}</a>
+    <span class="mut sm">${lb ? t("上次 " + when(lb.at) + " · " + lb.models + " 个模型 (+" + lb.added + " / -" + lb.removed + ")", "last " + when(lb.at) + " · " + lb.models + " models (+" + lb.added + " / -" + lb.removed + ")") : t("还没同步过", "never synced")}</span>
+  </div>
+</section>
 
-<div class="card">
-  <h2>${t("关于", "About")}</h2>
-  <dl>
+<details class="card help" style="padding:.9em 1.1em">
+  <summary style="font-weight:600;font-size:13px;color:var(--fg)">${t("关于策略", "About the strategy")}</summary>
+  <dl style="margin-top:.7em">
     <dt>${t("策略", "strategy")}</dt><dd><code>${esc(d.routing)}</code> — ${t("无限火力：免费额度快到期 → 免费额度 → 5 小时用量快到期 → 5 小时用量 → 永久额度", "unlimited: expiring free quota → free quota → expiring 5h window → 5h window → permanent")}</dd>
     <dt>magpie</dt><dd><code>${esc(d.web)}</code></dd>
     <dt>gateway</dt><dd><code>${esc(d.gateway)}</code></dd>
   </dl>
   <p class="mut sm" style="margin:.7em 0 0">${t("策略跑在 magpie 的 moejs 里，只拿得到每个 seat 的 key / used / soon / pace / tokens / resting，没有免费额度与窗口类型字段，所以按 soon（各窗口重置点）近似分档：≤6h 视为 5 小时窗，≤24h 视为免费额度快到期。", "The strategy runs inside magpie's moejs and only sees each seat's key / used / soon / pace / tokens / resting — no free-quota or window-type field. Tiers are approximated from soon (each window's reset): ≤6h is the 5h window, ≤24h is expiring free quota.")}</p>
-</div>
+</details>
 </main>
+
+<div id="busy"><div class="box"><span class="spin"></span><span id="busytext">${t("处理中…", "working…")}</span></div></div>
+
+<dialog id="del">
+  <div class="dlg">
+    <h3>${t("删除这个自动组？", "Delete this auto group?")}</h3>
+    <p id="delname"></p>
+    <p class="sm">${t("删除后不再自动维护它。", "It will no longer be maintained automatically.")}</p>
+    <div class="row"><button class="act" id="delno">${t("取消", "cancel")}</button><button class="act danger" id="delyes">${t("删除", "delete")}</button></div>
+  </div>
+</dialog>
+
 <script>
 // 沙盒 frame 只有 allow-scripts：没有 allow-forms（表单提交会被拦），也不能 fetch。
 // 所以动作一律是导航到服务的 GET 路径，服务改完状态 303 跳回首页。
-const go = (u) => { location.href = u }
+const busy = (text) => {
+  const b = document.getElementById("busy")
+  document.getElementById("busytext").textContent = text || "处理中…"
+  b.classList.add("on")
+}
+const go = (u, text) => { busy(text); location.href = u }
+// 任何链接/按钮点下去立刻给反馈：慢操作（问策略模型）也不会像没反应。
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a.act")
+  if (!a || a.getAttribute("href") === null) return
+  e.preventDefault()
+  go(a.getAttribute("href"))
+})
 const add = document.getElementById("add")
 if (add) add.onclick = () => {
   const v = document.getElementById("model").value.trim()
-  if (v) go("add?model=" + encodeURIComponent(v))
+  if (!v) { document.getElementById("model").focus(); return }
+  add.disabled = true
+  go("add?model=" + encodeURIComponent(v), "正在建组，策略模型判断中…")
 }
 const lsave = document.getElementById("lsave")
 if (lsave) lsave.onclick = () => {
@@ -892,6 +972,21 @@ if (bsave) bsave.onclick = () => {
     on: document.getElementById("bon").checked ? "1" : "0",
   })
   go("bili?" + p.toString())
+}
+// 删除：原地弹确认，不再跳到单独的确认页。
+const dlg = document.getElementById("del")
+let pending = ""
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-del]")
+  if (!b) return
+  pending = b.getAttribute("data-del")
+  document.getElementById("delname").textContent = b.getAttribute("data-name") || pending
+  if (dlg.showModal) dlg.showModal()
+})
+document.getElementById("delno").onclick = () => dlg.close()
+document.getElementById("delyes").onclick = () => {
+  dlg.close()
+  go("remove?id=" + encodeURIComponent(pending) + "&yes=1", "正在删除…")
 }
 </script>
 </body>
