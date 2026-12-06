@@ -380,10 +380,13 @@ async function syncGroups(state) {
     const haveMembers = new Set((have.members || []).map((m) => String(m).replace(/:[a-z]+$/, "")))
     const keep = (have.members || []).filter((m) => !excluded(m))
     const add = want.members.filter((m) => !haveMembers.has(m))
-    if (add.length || keep.length !== (have.members || []).length) {
+    // 用户在 magpie 里改过的名字保留；只有自动生成的名字才跟着叫法更新。
+    if (have.name && !String(have.name).startsWith("magpie-auto-group/")) want.name = have.name
+    const renamed = !!have.name && have.name !== want.name
+    if (add.length || renamed || keep.length !== (have.members || []).length) {
       await web("/api/groups/save", {
         method: "POST",
-        body: JSON.stringify({ ...want, name: have.name || want.name, members: [...keep, ...add] }),
+        body: JSON.stringify({ ...want, name: want.name, members: [...keep, ...add] }),
       })
       updated.push({ id: want.id, added: add, removed: (have.members || []).length - keep.length })
     }
