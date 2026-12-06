@@ -891,9 +891,9 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
 
 <section class="card">
   <h2>${t("策略模型（可选）", "Strategy model (optional)")}</h2>
-  <p class="lead">${t("配上之后，上面写的每个叫法都会和网关里所有模型键一起交给它判断，由它决定哪些键是同一个底层模型；没配就只用名称匹配。支持 d3（如 <code>http://192.168.1.115:4101</code>）与 OpenAI 兼容（如 <code>http://192.168.1.115:4102/v1</code>），地址可省 /v1。", "When set, every name above is judged against all gateway model keys by this model, which decides which keys are the same underlying model; without it only name matching is used. Works with d3 (e.g. <code>http://192.168.1.115:4101</code>) and OpenAI-compatible endpoints (e.g. <code>http://192.168.1.115:4102/v1</code>); /v1 may be omitted.")}</p>
+  <p class="lead">${t("配上之后，上面写的每个叫法都会和网关里所有模型键一起交给它判断，由它决定哪些键是同一个底层模型；没配就只用名称匹配。支持 d3（如 <code>http://your-host:4101</code>）与 OpenAI 兼容（如 <code>http://your-host:4102/v1</code>），地址可省 /v1。", "When set, every name above is judged against all gateway model keys by this model, which decides which keys are the same underlying model; without it only name matching is used. Works with d3 (e.g. <code>http://your-host:4101</code>) and OpenAI-compatible endpoints (e.g. <code>http://your-host:4102/v1</code>); /v1 may be omitted.")}</p>
   <div class="grid3">
-    <div class="field"><label>${t("地址", "address")}</label><input type="text" id="lurl" value="${esc(lc.url || "")}" placeholder="http://192.168.1.115:4101"></div>
+    <div class="field"><label>${t("地址", "address")}</label><input type="text" id="lurl" value="${esc(lc.url || "")}" placeholder="http://your-host:4101"></div>
     <div class="field"><label>${t("模型（留空取第一个）", "model (first if empty)")}</label><input type="text" id="lmodel" value="${esc(lc.model || "")}"></div>
     <div class="field"><label>${t("api key（可选）", "api key (optional)")}</label><input type="text" id="lkey" value="${esc(lc.key || "")}"></div>
     <button class="act pri" id="lsave">${t("保存", "save")}</button>
@@ -905,7 +905,7 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
   <h2>billion-context ${t("同步", "sync")}</h2>
   <p class="lead">${t("把 magpie 的 /v1/models 合并进 bili 该上游的 models 表（不删已有项），随后调用 /__bili/config/reload。", "Merges magpie's /v1/models into that bili upstream's model table (nothing existing is removed), then calls /__bili/config/reload.")}</p>
   <div class="grid3">
-    <div class="field"><label>${t("bili 地址", "bili address")}</label><input type="text" id="burl" value="${esc(b.url || "")}" placeholder="http://192.168.1.118:8788"></div>
+    <div class="field"><label>${t("bili 地址", "bili address")}</label><input type="text" id="burl" value="${esc(b.url || "")}" placeholder="http://your-host:8788"></div>
     <div class="field"><label>${t("上游键（留空取第一个）", "upstream key (first if empty)")}</label><input type="text" id="bup" value="${esc(b.upstream || "")}"></div>
     <div class="field"><label>${t("间隔秒", "every (s)")}</label><input type="number" id="bevery" min="30" step="30" value="${Number(b.everySeconds) || 300}"></div>
     <button class="act pri" id="bsave">${t("保存", "save")}</button>
