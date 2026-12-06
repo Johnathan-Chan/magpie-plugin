@@ -44,10 +44,11 @@ function loadState() {
       lastSync: s.lastSync || null,
       lastBili: s.lastBili || null,
       lastLlm: s.lastLlm || null,
+      lastMerge: s.lastMerge || null,
       lastError: s.lastError || "",
     }
   } catch {
-    return { wanted: [], blacklist: {}, bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastError: "" }
+    return { wanted: [], blacklist: {}, bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastMerge: null, lastError: "" }
   }
 }
 
@@ -307,6 +308,8 @@ async function mergeNewKeys(state, w, providers) {
   w.keys = m.keys
   w.rejected = m.rejected
   if (m.added.length) w.mergedAt = Date.now()
+  state.lastMerge = { at: Date.now(), query: q, checked: fresh.length, added: m.added }
+  return m.added.length
 }
 
 // ---- 组维护（需求②③④） ---------------------------------------------------
@@ -516,6 +519,7 @@ async function snapshot(state) {
       lastSync: state.lastSync,
       lastBili: state.lastBili,
       lastLlm: state.lastLlm,
+      lastMerge: state.lastMerge,
       lastError: state.lastError,
     },
   }
@@ -683,6 +687,7 @@ function pageHTML(d, q) {
   const s = d.state.lastSync
   const lb = d.state.lastBili
   const ll = d.state.lastLlm
+  const lm = d.state.lastMerge
 
   const providerRows = d.providers.map((p) =>
     `<tr><td><a class="act${p.blocked ? "" : " on"}" href="blacklist?provider=${encodeURIComponent(p.id)}&on=${p.blocked ? 0 : 1}">${p.blocked ? t("加入", "join") : t("排除", "exclude")}</a></td>` +
@@ -765,7 +770,7 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
 
 <div class="card">
   <h2>${t("策略模型（可选）", "Strategy model (optional)")}</h2>
-  <p class="mut sm" style="margin:0 0 .6em">${t("配了之后，「按模型名建组」先让这个模型从网关里所有候选模型键中挑出同一个底层模型（不同供应商叫法不同也能归并）；没配或它答不出来，就退回名称匹配。", "When set, adding a model first asks this model which of the gateway's candidate keys are the same underlying model (different vendor names get merged). Unset or unanswered, it falls back to name matching.")}</p>
+  <p class="mut sm" style="margin:0 0 .6em">${t("配了之后，「按模型名建组」和之后的定时同步都会先让这个模型判断：网关里哪些模型键是同一个底层模型（不同供应商叫法不同也能归并）。没配或它答不出来，就退回名称匹配。", "When set, adding a model and every later sync ask this model which of the gateway's candidate keys are the same underlying model (different vendor names get merged). Unset or unanswered, it falls back to name matching.")}</p>
   <p class="mut sm" style="margin:0 0 .6em">${t("支持两种：OpenAI 兼容的 /v1（如 http://192.168.1.115:4102/v1，可填模型名与密钥），以及 d3 决策模型（如 http://192.168.1.115:4101，走 /v1/systemone，不用填模型名）。", "Two kinds: an OpenAI-compatible /v1 (e.g. http://192.168.1.115:4102/v1, model and key optional), or a d3 decision model (e.g. http://192.168.1.115:4101, uses /v1/systemone, no model needed).")}</p>
   <div class="row">
     <input type="text" id="lurl" value="${esc(l.url || "")}" placeholder="http://192.168.1.115:4101">
@@ -773,6 +778,7 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
     <input type="password" id="lkey" value="${esc(l.key || "")}" placeholder="${t("密钥（可选）", "key (optional)")}" style="min-width:10em">
     <button class="act pri" id="lsave">${t("保存", "save")}</button>
   </div>  <p class="mut sm" style="margin:.6em 0 0">${ll ? (ll.error ? t("上次调用失败：", "last call failed: ") + esc(ll.error) : t("上次 ", "last ") + new Date(ll.at).toLocaleString() + ` · ${esc(ll.kind || "")} ${esc(ll.model || "")} · ${esc(ll.query || "")} → ${ll.keys && ll.keys.length ? ll.keys.map(esc).join(" + ") : t("没归并出结果，已退回名称匹配", "no merge, fell back to name matching")}`) : t("还没调用过", "never called")}</p>
+  <p class="mut sm" style="margin:.3em 0 0">${lm ? t("定时同步最近一次检查 ", "last sync check ") + new Date(lm.at).toLocaleString() + ` · ${esc(lm.query || "")} · ${t("查了 ", "checked ")}${lm.checked}${t(" 个新键", " new keys")} → ${lm.added && lm.added.length ? lm.added.map(esc).join(" + ") : t("没有新的同款模型", "nothing new")}` : t("定时同步还没检查过新键（新增供应商或模型后才会问策略模型）", "sync has not checked new keys yet (it asks only after a provider or model is added)")}</p>
 </div>
 
 <div class="card">
