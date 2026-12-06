@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { applyMerge, collapseWanted, enabledModels, expandSnapshots, groupByModel, groupId, matchModel, mergeKeys, normKey, pickModel, preferBase } from "./lib.js"
+import { aliasKeys, enabledModels, groupByModel, groupId, nearMiss, splitAliases } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -32,23 +32,25 @@ function loadState() {
   try {
     const s = JSON.parse(readFileSync(STATE_FILE, "utf8"))
     return {
-      // 用户点名要维护的模型：{q 输入的模型名, name 规范名, keys 归并后的分组键, id 组 id}
-      // 删组即从此移除。早期版本存的是字符串，这里顺手迁移。
-      wanted: (Array.isArray(s.wanted) ? s.wanted : []).map((w) =>
-        typeof w === "string" ? { q: w, name: "", keys: [w], id: groupId(w) } : w
-      ).filter((w) => w && Array.isArray(w.keys) && w.keys.length),
+      // 用户点名要维护的模型：{q 原样输入, aliases 用 | 分开的叫法, keys 命中的分组键, id 组 id}
+      // 删组即从此移除。早期版本存的是字符串或 {keys}，这里顺手迁移。
+      wanted: (Array.isArray(s.wanted) ? s.wanted : []).map((w) => {
+        if (typeof w === "string") return { q: w, aliases: splitAliases(w), keys: [w], id: groupId(w) }
+        if (!w || typeof w !== "object") return null
+        const keys = Array.isArray(w.keys) ? w.keys : []
+        // 老条目没有 aliases：把原来的 q 和已经匹配到的键都当别名，组不会缩小。
+        const aliases = Array.isArray(w.aliases) ? w.aliases : [...new Set([...splitAliases(w.q), ...keys])]
+        return { ...w, aliases, keys }
+      }).filter((w) => w && w.keys.length),
       blacklist: s.blacklist && typeof s.blacklist === "object" ? s.blacklist : {},
       bili: s.bili && typeof s.bili === "object" ? s.bili : {},
-      llm: s.llm && typeof s.llm === "object" ? s.llm : {},
       groupDefaults: s.groupDefaults && typeof s.groupDefaults === "object" ? s.groupDefaults : {},
       lastSync: s.lastSync || null,
       lastBili: s.lastBili || null,
-      lastLlm: s.lastLlm || null,
-      lastMerge: s.lastMerge || null,
       lastError: s.lastError || "",
     }
   } catch {
-    return { wanted: [], blacklist: {}, bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastMerge: null, lastError: "" }
+    return { wanted: [], blacklist: {}, bili: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastError: "" }
   }
 }
 
@@ -117,203 +119,19 @@ async function readGroups() {
   return Array.isArray(r.groups) ? r.groups : []
 }
 
-// ---- 策略模型（可选） -----------------------------------------------------
+// ---- 按别名解析（需求②） -------------------------------------------------
 //
-// 只靠名称归一化会把同一模型拆成两个键（dumate 没有 merge，id 是
-// deepseek-v41-flash；minimax 有 minimax-m4 与 minimaxm4）。配了策略模型就让它
-// 从全部候选键里挑出「同一个底层模型」的键；没配或失败就退回名称匹配。
+// 同款模型在不同供应商里叫法不一致（dumate 没有 merge，id 是 deepseek-v41-flash；
+// minimax 有 minimax-m4 与 minimaxm4）。插件不做任何猜测：用户用 | 把几个叫法
+// 都写上，每个叫法各自匹配，取并集建组。新增供应商时，只要它的叫法命中其中
+// 任何一个，就自动进组。
 
-// 网关里全部候选键 → [{key, samples:[供应商 :: 模型名]}]
-function keyIndex(providers, opts) {
-  const map = new Map()
-  for (const m of enabledModels(providers, opts)) {
-    if (!map.has(m.key)) map.set(m.key, [])
-    const list = map.get(m.key)
-    const s = m.provider + " :: " + m.name
-    if (list.length < 5 && !list.includes(s)) list.push(s)
-  }
-  return [...map].map(([key, samples]) => ({ key, samples }))
-}
-
-const MERGE_RULES = `判断标准：
-1. 同一个底层模型、只是不同供应商的叫法不同（大小写、连字符、vendor 前缀、厂商缩写 sn- 等）→ 是。
-2. 同一模型的日期快照后缀（如 -1017、-20250630）→ 是；真正的版本号不同（如 4.1 与 4.2、5.3 与 5.4）→ 否。
-3. free / 免费 与付费 → 否。
-4. 尺寸或规格不同（如 35b 与 7b、omni 与普通、next 与普通）→ 否。
-5. 拿不准 → 否。`
-
-// d3 是决策模型（POST /v1/systemone），不是聊天模型：每个候选键问一个是/否，
-// 一次读入所有问题，比逐个聊天快得多，也更容易守住「拿不准就说否」。
-// 阈值 0.8 而非官方的 0.5：实测只输 "glm" 时，glm-5.4 / glm-5.2 会得到 0.59–0.66，
-// 0.5 会把三个版本并成一组。
-const D3_YES = 0.8
-
-async function askD3(base, query, index) {
-  const questions = {}
-  for (const x of index) {
-    questions[x.key] = {
-      type: "noul",
-      instructions:
-        `用户要建一个针对模型「${query}」的路由组。候选模型键是「${x.key}」，由这些供应商提供：${x.samples.join("; ")}。\n` +
-        `它和用户说的「${query}」是不是同一个底层模型？\n${MERGE_RULES}`,
-    }
-  }
-  const r = await fetch(base + "/systemone", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ state: { task: "LLM 网关模型归并" }, questions }),
-    signal: AbortSignal.timeout(60000),
-  })
-  const text = await r.text()
-  if (!r.ok) throw new Error("策略模型 " + r.status + " " + text.slice(0, 160))
-  const j = JSON.parse(text)
-  const keys = []
-  for (const [k, v] of Object.entries(j.answers || {})) {
-    if (v && !v.error && typeof v.noul === "number" && v.noul >= D3_YES) keys.push(k)
-  }
-  return { name: "", keys, model: j.model || "d3" }
-}
-
-function llmPrompt(query, index) {
-  return `你在给一个 LLM 网关做模型归并。下面是网关里已有的模型分组键，括号里是提供它的供应商和它们自己的叫法。
-
-${index.map((x) => "- " + x.key + "  (" + x.samples.join(" | ") + ")").join("\n")}
-
-用户要建的路由组针对模型：「${query}」
-
-判断上面哪些键指的是同一个底层模型（只是不同供应商叫法不同），并且和用户说的这个模型是同一个。
-
-硬规则（违反即错）：
-${MERGE_RULES}
-
-日期快照（-1017 这种）要合并进同一组；真正的版本号（4.1 / 4.2、5.3 / 5.4）不能混。
-
-只输出一行 JSON，不要解释：
-{"name":"规范显示名","keys":["键1","键2"]}`
-}
-
-async function askChat(base, state, query, index) {
-  const l = state.llm || {}
-  const body = {
-    model: l.model || (await firstModel(base)),
-    messages: [{ role: "user", content: llmPrompt(query, index) }],
-    temperature: 0,
-    max_tokens: 1500,
-  }
-  if (l.key) body.api_key = l.key // 有些网关只认 body 里的 key，不认 Bearer
-  const headers = { "content-type": "application/json" }
-  if (l.key) headers.authorization = "Bearer " + l.key
-  const r = await fetch(base + "/chat/completions", {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(60000),
-  })
-  const text = await r.text()
-  if (!r.ok) throw new Error("策略模型 " + r.status + " " + text.slice(0, 160))
-  const j = JSON.parse(text)
-  const msg = (j.choices && j.choices[0] && j.choices[0].message) || {}
-  // 有的模型把答案放在 reasoning 里，content 为 null。
-  const out = pickModel(msg.content || msg.reasoning || msg.reasoning_content, index.map((x) => x.key))
-  return { ...out, model: body.model }
-}
-
-// 两种协议自动区分：GET /models 回 {data:[…]} 是 OpenAI 兼容，回 {models:[…]} 是 d3。
-// 地址允许写 http://host:4101 或 http://host:4102/v1，缺 /v1 时自动补一次。
-async function llmKind(base) {
-  for (const b of [base, base + "/v1"]) {
-    let j
-    try {
-      const r = await fetch(b + "/models", { signal: AbortSignal.timeout(15000) })
-      if (!r.ok) continue
-      j = await r.json()
-    } catch {
-      continue
-    }
-    if (Array.isArray(j && j.models)) return { base: b, kind: "d3" }
-    if (Array.isArray(j && j.data)) return { base: b, kind: "openai" }
-  }
-  throw new Error("策略模型 " + base + " 没有 OpenAI 兼容的 /models，也不是 d3")
-}
-
-async function askModel(state, query, index) {
-  const l = state.llm || {}
-  const url = String(l.url || "").trim().replace(/\/+$/, "").replace(/\/(chat\/completions|systemone)$/, "")
-  if (!url) return null
-  const probe = await llmKind(url)
-  const out =
-    probe.kind === "d3"
-      ? await askD3(probe.base, query, index)
-      : await askChat(probe.base, state, query, index)
-  state.lastLlm = { at: Date.now(), query, kind: probe.kind, name: out.name, keys: out.keys, model: out.model }
-  return out
-}
-
-async function firstModel(base) {
-  const r = await fetch(base + "/models", { signal: AbortSignal.timeout(15000) })
-  const j = await r.json()
-  const id = j && j.data && j.data[0] && j.data[0].id
-  if (!id) throw new Error("策略模型没有配 model，且 " + base + "/models 里没有模型")
-  return id
-}
-
-// resolveModel: 用户输入的模型名 → 要维护的组 {q, name, keys, id}。
-// 配了策略模型就让它归并，否则（或它答不出来）退回 matchModel 的名称匹配。
-async function resolveModel(state, query, providers) {
-  const q = String(query || "").trim()
-  const index = keyIndex(providers, { blacklist: state.blacklist })
-  const allKeys = index.map((x) => x.key)
-  const l = state.llm || {}
-  // 名称匹配的键也留着：组 id 取「两边都认的键」，这样先按名称建过的组
-  // 在配好策略模型后 id 不变，不会多出一个重复组。
-  const named = matchModel(providers, q, { blacklist: state.blacklist })
-  if (l.url) {
-    try {
-      const out = await askModel(state, q, index)
-      if (out && out.keys.length) {
-        // 策略模型给了答案就以它为准（哪怕护栏把键全滤掉 → 空，让用户写清楚）；
-        // 只有它完全没答出来时才退回名称匹配。
-        const keys = expandSnapshots(mergeKeys(q, out.keys, named), allKeys)
-        if (state.lastLlm) state.lastLlm.keys = keys
-        // id 用不带日期后缀的键：先输「...flash」还是「...flash 1017」都落到同一个组。
-        const idKey = preferBase(keys) || out.keys[0]
-        // 名字留空就用第一个成员的显示名（syncGroups 里处理），d3 不回名字。
-        // rejected 记下这次判为「不是同一个模型」的键，定时同步时不必重问。
-        // 护栏把键全滤空时不记：那是「用户名字太笼统」，不是「这些键都不是」。
-        const rejected = keys.length ? allKeys.filter((k) => !keys.includes(k)) : []
-        return { q, name: out.name || "", keys, id: groupId(idKey), rejected }
-      }
-    } catch (e) {
-      state.lastLlm = { at: Date.now(), query: q, error: String((e && e.message) || e) }
-    }
-  }
-  // 没配策略模型、或它调用失败：退回名称匹配，但同样过护栏 ——
-  // 否则只输 "glm" 会把 5.4 / 5.3 / 5.2 混成一组。
-  const keys = expandSnapshots(mergeKeys(q, [], named), allKeys)
-  return { q, name: "", keys, id: groupId(preferBase(keys) || normKey(q)) }
-}
-
-// mergeNewKeys: 定时同步时，网关里出现了组还没见过的键（新供应商/新模型），
-// 就只问这些新键 —— 和添加时同一套判断（策略模型 + mergeKeys 护栏）。
-// 问过且判为「不是」的键记进 rejected，下次不再重复问。
-async function mergeNewKeys(state, w, providers) {
-  if (!(state.llm && state.llm.url)) return
-  const index = keyIndex(providers, { blacklist: state.blacklist })
-  const allKeys = index.map((x) => x.key)
-  const known = new Set(w.keys)
-  const rejected = new Set(w.rejected || [])
-  const fresh = index.filter((x) => !known.has(x.key) && !rejected.has(x.key))
-  if (!fresh.length) return
-  const q = w.q || w.keys[0]
-  const out = await askModel(state, q, fresh)
-  if (!out) return
-  // 策略模型答了「都不是」也算答了：全部记进 rejected，否则每轮同步都重问一遍。
-  const m = applyMerge(q, out.keys, w, fresh.map((x) => x.key))
-  w.keys = expandSnapshots(m.keys, allKeys)
-  w.rejected = m.rejected
-  if (m.added.length) w.mergedAt = Date.now()
-  state.lastMerge = { at: Date.now(), query: q, checked: fresh.length, added: m.added }
-  return m.added.length
+// resolveWanted: 输入（可用 | 分隔多个叫法）→ 要维护的组。
+// 组 id 取第一个叫法命中的第一个键，所以把规范叫法写在最前面，id 就稳定。
+function resolveWanted(providers, query, blacklist) {
+  const aliases = splitAliases(query)
+  const keys = aliasKeys(providers, aliases, { blacklist })
+  return { q: String(query || "").trim(), name: "", aliases, keys, id: groupId(keys[0] || aliases[0] || "model") }
 }
 
 // ---- 组维护（需求②③④） ---------------------------------------------------
@@ -336,23 +154,16 @@ function defaultGroup(g, opts) {
 
 // 只维护用户点名的模型：wanted 里每项，找到就建/补成员，找不到就跳过。
 async function syncGroups(state) {
-  // 老状态里可能有同一模型的多个日期快照维护项：并成一项，多余的组删掉。
-  const merged = collapseWanted(state.wanted)
-  if (merged.removed.length) {
-    state.wanted = merged.wanted
-    for (const id of merged.removed) await deleteGroup(state, id)
-  }
   const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
   const existing = new Map(groups.map((g) => [g.id, g]))
   const added = [], updated = [], missing = []
+  const opts = { blacklist: state.blacklist }
 
-  let mergeError = ""
   for (const w of state.wanted) {
-    // 新供应商/新模型叫法：让策略模型只判这些新键，判为同款的并进组。
-    await mergeNewKeys(state, w, providers).catch((e) => {
-      mergeError = "策略模型 " + ((e && e.message) || e)
-    })
-    const g = groupByModel(providers, w.keys, { blacklist: state.blacklist })
+    // 每轮都按别名重新匹配：新供应商只要叫法命中其中一个别名，就自动进组。
+    const keys = aliasKeys(providers, w.aliases || splitAliases(w.q), opts)
+    if (keys.length) w.keys = keys
+    const g = groupByModel(providers, w.keys, opts)
     if (!g) { missing.push(w.q || w.id); continue }
     const want = defaultGroup(g, state.groupDefaults)
     want.id = w.id
@@ -375,7 +186,7 @@ async function syncGroups(state) {
     }
   }
 
-  state.lastSync = { at: Date.now(), wanted: state.wanted.length, added: added.length, updated: updated.length, missing, mergeError }
+  state.lastSync = { at: Date.now(), wanted: state.wanted.length, added: added.length, updated: updated.length, missing }
   saveState(state)
   return { added, updated, missing }
 }
@@ -494,13 +305,15 @@ async function snapshot(state) {
   const opts = { blacklist: state.blacklist }
   const found = []
   for (const w of state.wanted) {
-    const g = groupByModel(providers, w.keys, opts)
+    const keys = aliasKeys(providers, w.aliases || splitAliases(w.q), opts)
+    const g = groupByModel(providers, keys.length ? keys : w.keys, opts)
     const have = groups.find((x) => x.id === w.id)
     found.push({
       id: w.id,
       q: w.q || "",
+      aliases: w.aliases || splitAliases(w.q),
       name: g ? (w.name || g.name) : (w.name || w.q || w.id),
-      keys: w.keys,
+      keys: keys.length ? keys : w.keys,
       members: g ? g.members.map((m) => m.provider + "/" + m.model) : [],
       exists: !!have,
       groupMembers: have ? (have.members || []).length : 0,
@@ -524,12 +337,9 @@ async function snapshot(state) {
       wanted: state.wanted,
       blacklist: state.blacklist,
       bili: state.bili,
-      llm: state.llm,
       groupDefaults: state.groupDefaults,
       lastSync: state.lastSync,
       lastBili: state.lastBili,
-      lastLlm: state.lastLlm,
-      lastMerge: state.lastMerge,
       lastError: state.lastError,
     },
   }
@@ -565,19 +375,22 @@ async function handle(req, res, port) {
     if (p === "/add") {
       const state = loadState()
       const providers = await readProviders(state)
-      const w = await resolveModel(state, q.get("model"), providers)
+      const w = resolveWanted(providers, q.get("model"), state.blacklist)
       if (w.keys.length) {
-        // 同一模型的不同日期快照会先后被添加成两项：并成一项，
-        // 顺手把多出来的那个组从 magpie 里删掉，避免同款模型两个组。
-        const merged = collapseWanted([...state.wanted.filter((x) => x.id !== w.id), w])
-        state.wanted = merged.wanted
+        // 同一模型再添加别的叫法：并进已有的那一项，而不是建第二个组。
+        const same = state.wanted.find((x) => x.id === w.id)
+        if (same) same.aliases = [...new Set([...(same.aliases || []), ...w.aliases])]
+        else state.wanted.push(w)
         saveState(state)
-        for (const id of merged.removed) await deleteGroup(state, id)
         await syncGroups(state)
-      } else {
-        saveState(state) // 记下 lastLlm 的失败原因
+        return back(res)
       }
-      return back(res, w.keys.length ? "" : "没找到模型 " + (q.get("model") || "") + "（或者名字太笼统，带上版本号再试）")
+      // 没命中时把网关里相近的键列出来，用户照着补一个 | 叫法就能建组。
+      const near = nearMiss(providers, w.aliases[0] || "", { blacklist: state.blacklist }).slice(0, 8)
+      return back(
+        res,
+        "没找到模型 " + (q.get("model") || "") + (near.length ? "。网关里相近的有：" + near.join("、") + "（用 | 把要的写上）" : "，网关里没有相近的键")
+      )
     }
     if (p === "/remove") {
       const state = loadState()
@@ -607,16 +420,6 @@ async function handle(req, res, port) {
         upstream: String(q.get("upstream") || "").trim(),
         everySeconds: Math.max(30, Number(q.get("every")) || 300),
         on: q.get("on") === "1",
-      }
-      saveState(state)
-      return back(res)
-    }
-    if (p === "/llm") {
-      const state = loadState()
-      state.llm = {
-        url: String(q.get("url") || "").trim(),
-        model: String(q.get("model") || "").trim(),
-        key: String(q.get("key") || "").trim(),
       }
       saveState(state)
       return back(res)
@@ -696,11 +499,8 @@ function pageHTML(d, q) {
   const t = (a, b) => (zh ? a : b)
   const theme = q.get("theme") === "dark" ? "dark" : q.get("theme") === "light" ? "light" : ""
   const b = d.state.bili || {}
-  const l = d.state.llm || {}
   const s = d.state.lastSync
   const lb = d.state.lastBili
-  const ll = d.state.lastLlm
-  const lm = d.state.lastMerge
 
   const providerRows = d.providers.map((p) =>
     `<tr><td><a class="act${p.blocked ? "" : " on"}" href="blacklist?provider=${encodeURIComponent(p.id)}&on=${p.blocked ? 0 : 1}">${p.blocked ? t("加入", "join") : t("排除", "exclude")}</a></td>` +
@@ -711,7 +511,7 @@ function pageHTML(d, q) {
   const foundRows = d.found.length
     ? d.found.map((f) =>
       `<tr><td>${esc(f.name)}<div class="mut sm"><code>${esc(f.id)}</code></div>` +
-      (f.keys.length > 1 ? `<div class="mut sm">${t("归并 ", "merged ")}${f.keys.map((k) => `<code>${esc(k)}</code>`).join(" + ")}</div>` : "") +
+      (f.aliases && f.aliases.length > 1 ? `<div class="mut sm">${t("叫法 ", "names ")}${f.aliases.map((k) => `<code>${esc(k)}</code>`).join(" + ")}</div>` : "") +
       `</td>` +
       `<td>${f.members.length ? f.members.map((m) => `<code class="blk">${esc(m)}</code>`).join("") : `<span class="mut">${t("当前没有 2 个以上已启用供应商提供它", "no longer offered by 2+ enabled providers")}</span>`}</td>` +
       `<td>${f.exists ? `<span class="pill ok">${t("已建", "built")}</span> <span class="mut sm">${f.groupMembers} ${t("成员", "members")}</span>` : `<span class="pill warn">${t("待建", "pending")}</span>`}</td>` +
@@ -774,24 +574,12 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
 
 <div class="card">
   <h2>${t("按模型名建组", "Group by model name")}</h2>
-  <p class="mut sm" style="margin:0 0 .6em">${t("输入模型名（如 deepseek-v4.1-flash），把所有已启用供应商里提供它的自动建成一个路由组；之后新增的供应商会自动追加。", "Enter a model name (e.g. deepseek-v4.1-flash): every enabled provider offering it becomes one routing group, and providers added later join automatically.")}</p>
+  <p class="mut sm" style="margin:0 0 .6em">${t("输入模型名，把所有已启用供应商里提供它的自动建成一个路由组；之后新增的供应商会自动追加。", "Enter a model name: every enabled provider offering it becomes one routing group, and providers added later join automatically.")}</p>
+  <p class="mut sm" style="margin:0 0 .6em">${t("同一模型不同供应商叫法不一样时，用 | 把几种叫法都写上，例如 <code>deepseek-v4.1-flash | deepseek-v41-flash</code>；命中任何一个叫法的供应商都会进同一个组。组 id 取第一个叫法，所以把最常见的写在最前面。", "When vendors name the same model differently, write each name separated by |, e.g. <code>deepseek-v4.1-flash | deepseek-v41-flash</code>; a provider matching any of them joins the same group. The group id comes from the first name, so put the usual one first.")}</p>
   <div class="row">
-    <input type="text" id="model" placeholder="${t("模型名", "model name")}" autocomplete="off">
+    <input type="text" id="model" placeholder="${t("模型名，多个用 | 分开", "model names, separated by |")}" autocomplete="off" style="min-width:24em">
     <button class="act pri" id="add">${t("添加并建组", "add & build")}</button>
   </div>
-</div>
-
-<div class="card">
-  <h2>${t("策略模型（可选）", "Strategy model (optional)")}</h2>
-  <p class="mut sm" style="margin:0 0 .6em">${t("配了之后，「按模型名建组」和之后的定时同步都会先让这个模型判断：网关里哪些模型键是同一个底层模型（不同供应商叫法不同也能归并）。没配或它答不出来，就退回名称匹配。", "When set, adding a model and every later sync ask this model which of the gateway's candidate keys are the same underlying model (different vendor names get merged). Unset or unanswered, it falls back to name matching.")}</p>
-  <p class="mut sm" style="margin:0 0 .6em">${t("支持两种：OpenAI 兼容的 /v1（如 http://192.168.1.115:4102/v1，可填模型名与密钥），以及 d3 决策模型（如 http://192.168.1.115:4101，走 /v1/systemone，不用填模型名）。", "Two kinds: an OpenAI-compatible /v1 (e.g. http://192.168.1.115:4102/v1, model and key optional), or a d3 decision model (e.g. http://192.168.1.115:4101, uses /v1/systemone, no model needed).")}</p>
-  <div class="row">
-    <input type="text" id="lurl" value="${esc(l.url || "")}" placeholder="http://192.168.1.115:4101">
-    <input type="text" id="lmodel" value="${esc(l.model || "")}" placeholder="${t("模型名（d3 不用填）", "model (d3 needs none)")}" style="min-width:13em">
-    <input type="password" id="lkey" value="${esc(l.key || "")}" placeholder="${t("密钥（可选）", "key (optional)")}" style="min-width:10em">
-    <button class="act pri" id="lsave">${t("保存", "save")}</button>
-  </div>  <p class="mut sm" style="margin:.6em 0 0">${ll ? (ll.error ? t("上次调用失败：", "last call failed: ") + esc(ll.error) : t("上次 ", "last ") + new Date(ll.at).toLocaleString() + ` · ${esc(ll.kind || "")} ${esc(ll.model || "")} · ${esc(ll.query || "")} → ${ll.keys && ll.keys.length ? ll.keys.map(esc).join(" + ") : t("没归并出结果，已退回名称匹配", "no merge, fell back to name matching")}`) : t("还没调用过", "never called")}</p>
-  <p class="mut sm" style="margin:.3em 0 0">${lm ? t("定时同步最近一次检查 ", "last sync check ") + new Date(lm.at).toLocaleString() + ` · ${esc(lm.query || "")} · ${t("查了 ", "checked ")}${lm.checked}${t(" 个新键", " new keys")} → ${lm.added && lm.added.length ? lm.added.map(esc).join(" + ") : t("没有新的同款模型", "nothing new")}` : t("定时同步还没检查过新键（新增供应商或模型后才会问策略模型）", "sync has not checked new keys yet (it asks only after a provider or model is added)")}</p>
 </div>
 
 <div class="card">
@@ -802,7 +590,7 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
   </table>
   <div class="row" style="margin-top:.7em">
     <a class="act" href="sync">${t("立即同步", "sync now")}</a>
-    <span class="mut sm">${s ? t("上次 ", "last ") + new Date(s.at).toLocaleString() + t(" · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : "") + (s.mergeError ? " · " + s.mergeError : ""), " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "") + (s.mergeError ? " · " + s.mergeError : "")) : t("还没同步过", "never synced")}</span>
+    <span class="mut sm">${s ? t("上次 ", "last ") + new Date(s.at).toLocaleString() + t(" · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
   </div>
 </div>
 
@@ -857,15 +645,6 @@ if (bsave) bsave.onclick = () => {
     on: document.getElementById("bon").checked ? "1" : "0",
   })
   go("bili?" + p.toString())
-}
-const lsave = document.getElementById("lsave")
-if (lsave) lsave.onclick = () => {
-  const p = new URLSearchParams({
-    url: document.getElementById("lurl").value.trim(),
-    model: document.getElementById("lmodel").value.trim(),
-    key: document.getElementById("lkey").value.trim(),
-  })
-  go("llm?" + p.toString())
 }
 </script>
 </body>
