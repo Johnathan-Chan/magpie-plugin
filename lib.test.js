@@ -1,7 +1,7 @@
 // 自检：node --test（不依赖 magpie，也不需要网络）。
 import test from "node:test"
 import assert from "node:assert/strict"
-import { applyMerge, groupByModel, groupId, matchModel, mergeKeys, modelKey, normKey, orderSeats, pickModel, quotaTier } from "./lib.js"
+import { applyMerge, baseKey, collapseWanted, expandSnapshots, groupByModel, groupId, matchModel, mergeKeys, modelKey, normKey, orderSeats, pickModel, preferBase, quotaTier } from "./lib.js"
 
 const providers = [
   { id: "workbuddy", name: "WorkBuddy", models: [{ id: "deepseek-v4.1-flash", merge: "deepseek-v4-1-flash", context: 1000000 }] },
@@ -59,11 +59,11 @@ test("groupByModel 接受多个键，把策略模型判定为同一模型的供�
 test("applyMerge 只并入策略模型判为同款的新键，其余记进 rejected 不再重问", () => {
   const w = { q: "Deepseek v4.1 flash", keys: ["deepseek-v4-1-flash", "deepseekv41flash"] }
   const candidates = ["deepseek-v4-1-flash-1017", "deepseekflash", "glm-5-3-flash"]
-  // 策略模型说 1017 也是同一模型：护栏按数字签名挡住（41 vs 411017）
+  // 策略模型说 1017 也是同一模型：日期快照算同一版本，并进来（数字 41 相同）
   let m = applyMerge(w.q, ["deepseek-v4-1-flash-1017"], w, candidates)
-  assert.deepEqual(m.added, [])
-  assert.deepEqual(m.keys, ["deepseek-v4-1-flash", "deepseekv41flash"])
-  assert.deepEqual(m.rejected.sort(), [...candidates].sort())
+  assert.deepEqual(m.added, ["deepseek-v4-1-flash-1017"])
+  assert.deepEqual(m.keys, ["deepseek-v4-1-flash", "deepseekv41flash", "deepseek-v4-1-flash-1017"])
+  assert.deepEqual(m.rejected.sort(), ["deepseekflash", "glm-5-3-flash"])
 
   // 新供应商把同一个模型叫成 deepseek-v41-flash：数字一致，并进来
   const w2 = { q: "Deepseek v4.1 flash", keys: ["deepseek-v4-1-flash"], rejected: ["glm-5-3-flash"] }
@@ -71,6 +71,55 @@ test("applyMerge 只并入策略模型判为同款的新键，其余记进 rejec
   assert.deepEqual(m.added, ["deepseekv41flash"])
   assert.deepEqual(m.keys, ["deepseek-v4-1-flash", "deepseekv41flash"])
   assert.deepEqual(m.rejected.sort(), ["glm-5-3-flash", "qwen3-8-flash"])
+})
+
+test("baseKey 去掉日期快照后缀，但保留版本号", () => {
+  assert.equal(baseKey("deepseek-v4-1-flash-1017"), "deepseek-v4-1-flash")
+  assert.equal(baseKey("deepseek-v4-1-flash-20250630"), "deepseek-v4-1-flash")
+  assert.equal(baseKey("glm-5-3-flash"), "glm-5-3-flash") // 53 不是合法月日
+  assert.equal(baseKey("glm-5-4"), "glm-5-4")
+  assert.equal(baseKey("qwen3-8-flash"), "qwen3-8-flash") // 38 不是合法月日
+  assert.equal(baseKey("minimax-m4"), "minimax-m4")
+  assert.equal(baseKey("deepseek-v4-1-flash-1225"), "deepseek-v4-1-flash") // 12-25 是合法月日
+})
+
+test("expandSnapshots 把同 baseKey 的快照键一起带上", () => {
+  const all = ["deepseek-v4-1-flash", "deepseekv41flash", "deepseek-v4-1-flash-1017", "sndeepseekv41flash1017", "glm-5-3-flash"]
+  assert.deepEqual(expandSnapshots(["deepseek-v4-1-flash"], all).sort(), [
+    "deepseek-v4-1-flash",
+    "deepseek-v4-1-flash-1017",
+    "deepseekv41flash",
+  ])
+  // 1017 的名字归一化后也是同一个 baseKey，所以从带日期的那一边也能带上不带日期的
+  assert.deepEqual(expandSnapshots(["deepseek-v4-1-flash-1017"], all).sort(), [
+    "deepseek-v4-1-flash",
+    "deepseek-v4-1-flash-1017",
+    "deepseekv41flash",
+  ])
+})
+
+test("preferBase 优先不带日期后缀的键", () => {
+  assert.equal(preferBase(["deepseek-v4-1-flash-1017", "deepseek-v4-1-flash"]), "deepseek-v4-1-flash")
+  assert.equal(preferBase(["deepseek-v4-1-flash-1017"]), "deepseek-v4-1-flash-1017")
+})
+
+test("collapseWanted 把同一模型的两个快照维护项并成一项，并交出多余组 id", () => {
+  const wanted = [
+    { q: "DeepSeek-V4.1-Flash", keys: ["deepseek-v4-1-flash", "deepseekv41flash"], id: "magpie-auto-group-deepseek-v4-1-flash" },
+    { q: "DeepSeek V4.1 Flash 1017", keys: ["deepseek-v4-1-flash-1017", "sndeepseekv41flash1017"], id: "magpie-auto-group-deepseek-v4-1-flash-1017" },
+    { q: "MiniMax M4", keys: ["minimaxm4"], id: "magpie-auto-group-minimaxm4" },
+  ]
+  const m = collapseWanted(wanted)
+  assert.equal(m.wanted.length, 2)
+  assert.deepEqual(m.removed, ["magpie-auto-group-deepseek-v4-1-flash-1017"])
+  const ds = m.wanted.find((w) => w.keys.includes("deepseek-v4-1-flash"))
+  assert.equal(ds.id, "magpie-auto-group-deepseek-v4-1-flash")
+  assert.deepEqual(ds.keys.sort(), [
+    "deepseek-v4-1-flash",
+    "deepseek-v4-1-flash-1017",
+    "deepseekv41flash",
+    "sndeepseekv41flash1017",
+  ])
 })
 
 test("pickModel 只认已知键，容忍前后文和 reasoning 里的答案", () => {

@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { applyMerge, enabledModels, groupByModel, groupId, matchModel, mergeKeys, normKey, pickModel } from "./lib.js"
+import { applyMerge, collapseWanted, enabledModels, expandSnapshots, groupByModel, groupId, matchModel, mergeKeys, normKey, pickModel, preferBase } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -137,7 +137,7 @@ function keyIndex(providers, opts) {
 
 const MERGE_RULES = `判断标准：
 1. 同一个底层模型、只是不同供应商的叫法不同（大小写、连字符、vendor 前缀、厂商缩写 sn- 等）→ 是。
-2. 版本号或日期后缀不同（如 -1017 与不带日期）→ 否。
+2. 同一模型的日期快照后缀（如 -1017、-20250630）→ 是；真正的版本号不同（如 4.1 与 4.2、5.3 与 5.4）→ 否。
 3. free / 免费 与付费 → 否。
 4. 尺寸或规格不同（如 35b 与 7b、omni 与普通、next 与普通）→ 否。
 5. 拿不准 → 否。`
@@ -185,6 +185,8 @@ ${index.map((x) => "- " + x.key + "  (" + x.samples.join(" | ") + ")").join("\n"
 
 硬规则（违反即错）：
 ${MERGE_RULES}
+
+日期快照（-1017 这种）要合并进同一组；真正的版本号（4.1 / 4.2、5.3 / 5.4）不能混。
 
 只输出一行 JSON，不要解释：
 {"name":"规范显示名","keys":["键1","键2"]}`
@@ -260,6 +262,7 @@ async function firstModel(base) {
 async function resolveModel(state, query, providers) {
   const q = String(query || "").trim()
   const index = keyIndex(providers, { blacklist: state.blacklist })
+  const allKeys = index.map((x) => x.key)
   const l = state.llm || {}
   // 名称匹配的键也留着：组 id 取「两边都认的键」，这样先按名称建过的组
   // 在配好策略模型后 id 不变，不会多出一个重复组。
@@ -270,14 +273,15 @@ async function resolveModel(state, query, providers) {
       if (out && out.keys.length) {
         // 策略模型给了答案就以它为准（哪怕护栏把键全滤掉 → 空，让用户写清楚）；
         // 只有它完全没答出来时才退回名称匹配。
-        const keys = mergeKeys(q, out.keys, named)
+        const keys = expandSnapshots(mergeKeys(q, out.keys, named), allKeys)
         if (state.lastLlm) state.lastLlm.keys = keys
-        const idKey = keys.find((k) => named.includes(k)) || keys[0]
+        // id 用不带日期后缀的键：先输「...flash」还是「...flash 1017」都落到同一个组。
+        const idKey = preferBase(keys) || out.keys[0]
         // 名字留空就用第一个成员的显示名（syncGroups 里处理），d3 不回名字。
         // rejected 记下这次判为「不是同一个模型」的键，定时同步时不必重问。
         // 护栏把键全滤空时不记：那是「用户名字太笼统」，不是「这些键都不是」。
-        const rejected = keys.length ? index.map((x) => x.key).filter((k) => !keys.includes(k)) : []
-        return { q, name: out.name || "", keys, id: groupId(idKey || out.keys[0]), rejected }
+        const rejected = keys.length ? allKeys.filter((k) => !keys.includes(k)) : []
+        return { q, name: out.name || "", keys, id: groupId(idKey), rejected }
       }
     } catch (e) {
       state.lastLlm = { at: Date.now(), query: q, error: String((e && e.message) || e) }
@@ -285,8 +289,8 @@ async function resolveModel(state, query, providers) {
   }
   // 没配策略模型、或它调用失败：退回名称匹配，但同样过护栏 ——
   // 否则只输 "glm" 会把 5.4 / 5.3 / 5.2 混成一组。
-  const keys = mergeKeys(q, [], named)
-  return { q, name: "", keys, id: groupId(keys.find((k) => named.includes(k)) || keys[0] || named[0] || normKey(q)) }
+  const keys = expandSnapshots(mergeKeys(q, [], named), allKeys)
+  return { q, name: "", keys, id: groupId(preferBase(keys) || normKey(q)) }
 }
 
 // mergeNewKeys: 定时同步时，网关里出现了组还没见过的键（新供应商/新模型），
@@ -294,18 +298,18 @@ async function resolveModel(state, query, providers) {
 // 问过且判为「不是」的键记进 rejected，下次不再重复问。
 async function mergeNewKeys(state, w, providers) {
   if (!(state.llm && state.llm.url)) return
+  const index = keyIndex(providers, { blacklist: state.blacklist })
+  const allKeys = index.map((x) => x.key)
   const known = new Set(w.keys)
   const rejected = new Set(w.rejected || [])
-  const fresh = keyIndex(providers, { blacklist: state.blacklist }).filter(
-    (x) => !known.has(x.key) && !rejected.has(x.key)
-  )
+  const fresh = index.filter((x) => !known.has(x.key) && !rejected.has(x.key))
   if (!fresh.length) return
   const q = w.q || w.keys[0]
   const out = await askModel(state, q, fresh)
   if (!out) return
   // 策略模型答了「都不是」也算答了：全部记进 rejected，否则每轮同步都重问一遍。
   const m = applyMerge(q, out.keys, w, fresh.map((x) => x.key))
-  w.keys = m.keys
+  w.keys = expandSnapshots(m.keys, allKeys)
   w.rejected = m.rejected
   if (m.added.length) w.mergedAt = Date.now()
   state.lastMerge = { at: Date.now(), query: q, checked: fresh.length, added: m.added }
@@ -332,6 +336,12 @@ function defaultGroup(g, opts) {
 
 // 只维护用户点名的模型：wanted 里每项，找到就建/补成员，找不到就跳过。
 async function syncGroups(state) {
+  // 老状态里可能有同一模型的多个日期快照维护项：并成一项，多余的组删掉。
+  const merged = collapseWanted(state.wanted)
+  if (merged.removed.length) {
+    state.wanted = merged.wanted
+    for (const id of merged.removed) await deleteGroup(state, id)
+  }
   const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
   const existing = new Map(groups.map((g) => [g.id, g]))
   const added = [], updated = [], missing = []
@@ -557,9 +567,12 @@ async function handle(req, res, port) {
       const providers = await readProviders(state)
       const w = await resolveModel(state, q.get("model"), providers)
       if (w.keys.length) {
-        state.wanted = state.wanted.filter((x) => x.id !== w.id)
-        state.wanted.push(w)
+        // 同一模型的不同日期快照会先后被添加成两项：并成一项，
+        // 顺手把多出来的那个组从 magpie 里删掉，避免同款模型两个组。
+        const merged = collapseWanted([...state.wanted.filter((x) => x.id !== w.id), w])
+        state.wanted = merged.wanted
         saveState(state)
+        for (const id of merged.removed) await deleteGroup(state, id)
         await syncGroups(state)
       } else {
         saveState(state) // 记下 lastLlm 的失败原因

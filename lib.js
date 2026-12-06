@@ -2,6 +2,23 @@
 // 既被 unlimited.middleware.js（moejs，只能相对导入）用，也被 server.mjs 用。
 // 这里不能碰 fetch / process / fs：moejs 里只有 console。
 
+// baseKey: 去掉结尾的日期/快照后缀（-1017、-20250630 这类）。
+// deepseek-v4.1-flash 与 deepseek-v4.1-flash-1017 是同一个模型的不同快照，
+// 不该因此拆成两个组；5.3 与 5.4 这种版本号必须保留，所以只认「合法月日」的四位尾数
+// 和八位 YYYYMMDD。
+const DATE_TAIL = /[-._]?(\d{8}|\d{4})$/
+
+export function baseKey(k) {
+  const s = String(k || "")
+  const m = DATE_TAIL.exec(s)
+  if (!m) return s
+  const d = m[1]
+  if (d.length === 8) return s.slice(0, s.length - 8).replace(/[-._]+$/, "")
+  const mm = Number(d.slice(0, 2))
+  const dd = Number(d.slice(2))
+  return mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31 ? s.slice(0, s.length - 4).replace(/[-._]+$/, "") : s
+}
+
 // normKey: 把一个模型 id 压成可比较的键。deepseek-v4.1-flash / DeepSeek-V4.1-Flash
 // / deepseek-ai/DeepSeek-V4.1-Flash 都落到同一个键，因为不同供应商写法不一致。
 export function normKey(id) {
@@ -128,7 +145,9 @@ function variantsOf(s) {
 export function mergeKeys(query, llmKeys, named) {
   const q = String(query || "")
   const allowed = variantsOf(q)
-  const sig = (k) => String(k).replace(/[^0-9]/g, "")
+  // 数字签名先去掉日期快照后缀再比：deepseek-v4-1-flash-1017 与 deepseek-v4-1-flash
+  // 是同一模型的不同快照，数字都是 41；但 5.3 与 5.4 的 53 / 54 保留，仍算不同版本。
+  const sig = (k) => baseKey(normKey(k)).replace(/[^0-9]/g, "")
   const names = Array.isArray(named) ? named : []
   // 变体词只在策略模型给的新键上把关：名称已经命中的键不丢，
   // 否则 "kimi" 这种名字里带 pro 的模型会被自己的过滤条件清空。
@@ -155,6 +174,48 @@ export function applyMerge(query, llmKeys, w, candidates) {
     rejected: [...new Set([...rejected, ...candidates.filter((k) => !keys.includes(k))])],
     added,
   }
+}
+
+// expandSnapshots: 把「同一模型的不同日期快照」并进同一批键。
+// deepseek-v4-1-flash 与 deepseek-v4-1-flash-1017 归一到同一个 baseKey，
+// 只要有一个键在结果里，同 baseKey 的键就都算进来。
+export function expandSnapshots(keys, allKeys) {
+  const bases = new Set((keys || []).map((k) => baseKey(normKey(k))))
+  return [...new Set([...(keys || []), ...(allKeys || []).filter((k) => bases.has(baseKey(normKey(k))))])]
+}
+
+// preferBase: 组 id 用不带日期后缀的键，这样先输哪个名字都落在同一个组。
+export function preferBase(keys) {
+  const list = keys || []
+  return list.find((k) => baseKey(normKey(k)) === normKey(k)) || list[0] || ""
+}
+
+// collapseWanted: 同一个模型的不同日期快照会被先后添加成两个维护项
+// （先输 DeepSeek-V4.1-Flash，后来又输 DeepSeek V4.1 Flash 1017）。
+// 按 baseKey 合并成一项；被合并掉的那些组 id 放进 removed，交给调用方删除。
+export function collapseWanted(wanted) {
+  const groups = new Map()
+  for (const w of wanted || []) {
+    const key = baseKey(normKey(preferBase(w.keys) || w.id || ""))
+    const cur = groups.get(key)
+    if (!cur) {
+      groups.set(key, { ...w, keys: [...w.keys], rejected: [...(w.rejected || [])], ids: [w.id] })
+      continue
+    }
+    cur.keys = [...new Set([...cur.keys, ...w.keys])]
+    cur.rejected = [...new Set([...cur.rejected, ...(w.rejected || [])])].filter((k) => !cur.keys.includes(k))
+    cur.ids.push(w.id)
+    if (!cur.name && w.name) cur.name = w.name
+    if (w.mergedAt && (!cur.mergedAt || w.mergedAt > cur.mergedAt)) cur.mergedAt = w.mergedAt
+  }
+  const kept = []
+  const removed = []
+  for (const { ids, ...w } of groups.values()) {
+    const id = groupId(preferBase(w.keys) || w.id)
+    for (const old of ids) if (old !== id) removed.push(old)
+    kept.push({ ...w, id })
+  }
+  return { wanted: kept, removed }
 }
 
 // pickModel: 从策略模型的回复里取出它判定为同一模型的键。
