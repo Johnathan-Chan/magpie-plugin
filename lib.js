@@ -74,13 +74,15 @@ export function matchModel(providers, query, opts) {
   return keys.filter((k) => normKey(k).indexOf(nq) >= 0)
 }
 
-// groupByModel: 给定分组键，把提供该模型的已启用供应商收成成员。
+// groupByModel: 给定分组键（一个键，或策略模型判定为同一模型的几个键），
+// 把提供该模型的已启用供应商收成成员。
 // 返回 {key, name, members:[{provider, model, context}]} 或 null（成员 < 2）。
-export function groupByModel(providers, key, opts) {
+export function groupByModel(providers, keys, opts) {
+  const want = new Set(Array.isArray(keys) ? keys : [keys])
   const members = []
   let name = ""
   for (const m of enabledModels(providers, opts)) {
-    if (m.key !== key) continue
+    if (!want.has(m.key)) continue
     if (members.some((x) => x.provider === m.provider)) continue
     members.push({ provider: m.provider, providerName: m.providerName, model: m.model, context: m.context })
     if (!name && m.name) name = m.name
@@ -88,7 +90,8 @@ export function groupByModel(providers, key, opts) {
   if (members.length < 2) return null
   // 同组内：日期版本新的优先，其次上下文大的优先。
   members.sort((a, b) => versionRank(b.model) - versionRank(a.model) || b.context - a.context)
-  return { key, name: name || key, members }
+  const first = Array.isArray(keys) ? keys[0] : keys
+  return { key: first, keys: [...want], name: name || first, members }
 }
 
 const DATE_SUFFIX = /(?:^|[^0-9])(\d{4})(?:$|[^0-9])/
@@ -106,6 +109,50 @@ export function groupId(key) {
 // memberRef: magpie 的成员写法 provider/model，模型 id 里本身可能带斜杠。
 export function memberRef(m) {
   return m.provider + "/" + m.model
+}
+
+// mergeKeys: 策略模型给的键 + 名称匹配到的键 → 真正并进一组的键。
+// 三道护栏（实测 115 的模型会过度合并）：
+// 1. 用户输入的模型本身永远保留（名称匹配到的键一定在结果里）；
+// 2. 输入里带数字版本（v4.1、1017、5.3）时，键里的数字必须与它一致
+//    —— 挡住 deepseekflash 被并进 deepseek-v4.1-flash；
+// 3. 键里带输入没有的变体词（free / next / omni / pro …）就丢掉
+//    —— 挡住 qwen3-8-flash-next、-free 被并进普通版。
+const VARIANTS = ["free", "next", "omni", "pro", "lite", "weightless", "thinking", "preview", "plus", "turbo", "air"]
+
+function variantsOf(s) {
+  const n = normKey(s)
+  return VARIANTS.filter((v) => n.indexOf(v) >= 0)
+}
+
+export function mergeKeys(query, llmKeys, named) {
+  const q = String(query || "")
+  const allowed = variantsOf(q)
+  const sig = (k) => String(k).replace(/[^0-9]/g, "")
+  const names = Array.isArray(named) ? named : []
+  // 变体词只在策略模型给的新键上把关：名称已经命中的键不丢，
+  // 否则 "kimi" 这种名字里带 pro 的模型会被自己的过滤条件清空。
+  const picked = (Array.isArray(llmKeys) ? llmKeys : []).filter((k) => variantsOf(k).every((v) => allowed.includes(v)))
+  // 输入写了版本号就以它为准；只输 "glm" 这种没版本的，用策略模型选中的键的版本收紧。
+  const want = sig(q) || (picked.length ? sig(picked[0]) : "")
+  if (!want) {
+    // 完全没有版本线索：名称命中的键版本还各不相同（flash → 10 个键），
+    // 不猜，返回空让用户写清楚，而不是建出十个组。
+    return new Set(names.map(sig)).size <= 1 ? [...new Set([...names, ...picked])] : []
+  }
+  return [...new Set([...names, ...picked].filter((k) => sig(k) === want))]
+}
+
+// pickModel: 从策略模型的回复里取出它判定为同一模型的键。
+// 回复可能是纯 JSON，也可能带前后文（有的模型把答案放在 reasoning 里），
+// 所以按字段名找，再把不认识的键丢掉。
+export function pickModel(text, allKeys) {
+  const s = String(text || "")
+  const known = new Set(allKeys)
+  const km = /"keys"\s*:\s*\[([^\]]*)\]/.exec(s)
+  const keys = km ? [...km[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]).filter((k) => known.has(k)) : []
+  const nm = /"name"\s*:\s*"([^"]*)"/.exec(s)
+  return { name: nm ? nm[1].trim() : "", keys: [...new Set(keys)] }
 }
 
 const HOUR = 3600000

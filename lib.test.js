@@ -1,7 +1,7 @@
 // 自检：node --test（不依赖 magpie，也不需要网络）。
 import test from "node:test"
 import assert from "node:assert/strict"
-import { groupByModel, groupId, matchModel, modelKey, normKey, orderSeats, quotaTier } from "./lib.js"
+import { groupByModel, groupId, matchModel, mergeKeys, modelKey, normKey, orderSeats, pickModel, quotaTier } from "./lib.js"
 
 const providers = [
   { id: "workbuddy", name: "WorkBuddy", models: [{ id: "deepseek-v4.1-flash", merge: "deepseek-v4-1-flash", context: 1000000 }] },
@@ -46,6 +46,50 @@ test("matchModel 先精确后子串", () => {
   assert.deepEqual(matchModel(providers, "deepseek-v4-1-flash"), ["deepseek-v4-1-flash"])
   assert.deepEqual(matchModel(providers, "DeepSeek-V4.1-Flash"), ["deepseek-v4-1-flash"])
   assert.ok(matchModel(providers, "glm").length === 0)
+})
+
+test("groupByModel 接受多个键，把策略模型判定为同一模型的供应商并进一组", () => {
+  const p2 = providers.concat([{ id: "dumate", name: "Dumate", models: [{ id: "deepseek-v41-flash" }] }])
+  const g = groupByModel(p2, ["deepseek-v4-1-flash", normKey("deepseek-v41-flash")])
+  assert.deepEqual(g.members.map((m) => m.provider).sort(), ["dumate", "loomy", "workbuddy"])
+  assert.equal(g.key, "deepseek-v4-1-flash")
+  assert.deepEqual(g.keys.sort(), ["deepseek-v4-1-flash", "deepseekv41flash"])
+})
+
+test("pickModel 只认已知键，容忍前后文和 reasoning 里的答案", () => {
+  const all = ["deepseek-v4-1-flash", "deepseekv41flash", "deepseekflash"]
+  assert.deepEqual(
+    pickModel('{"name":"DeepSeek V4.1 Flash","keys":["deepseek-v4-1-flash","deepseekv41flash"]}', all),
+    { name: "DeepSeek V4.1 Flash", keys: ["deepseek-v4-1-flash", "deepseekv41flash"] }
+  )
+  // 编出来的键要丢掉
+  assert.deepEqual(pickModel('{"keys":["nope","deepseekflash"]}', all).keys, ["deepseekflash"])
+  assert.deepEqual(pickModel("I cannot help", all), { name: "", keys: [] })
+})
+
+test("mergeKeys 挡住过度合并，但保留策略模型对同版本不同叫法的判断", () => {
+  const named = ["deepseek-v4-1-flash", "deepseekv41flash"]
+  // 115 上的模型会把 deepseekflash（lobsterai 无 merge）也并进来：版本号不一致，丢掉
+  assert.deepEqual(
+    mergeKeys("Deepseek v4.1 flash", ["deepseek-v4-1-flash", "deepseekv41flash", "deepseekflash"], named),
+    ["deepseek-v4-1-flash", "deepseekv41flash"]
+  )
+  // qwen3-8-flash 的 -next / -omni 变体要挡住
+  assert.deepEqual(
+    mergeKeys("qwen3.8 flash", ["qwen3-8-flash", "qwen3-8-flash-next", "qwen3-8-omni-flash"], ["qwen3-8-flash"]),
+    ["qwen3-8-flash"]
+  )
+  // 版本号相同、只是供应商写法不同（glm 5.3 flash）可以并
+  assert.deepEqual(
+    mergeKeys("GLM 5.3 flash", ["glm-5-3-flash", "glm53flash"], ["glm-5-3-flash", "glm53flash"]),
+    ["glm-5-3-flash", "glm53flash"]
+  )
+  // 名称里带变体词不会清空已命中的键（kimi-k3-1-pro）
+  assert.deepEqual(mergeKeys("kimi", ["kimi-k3-1-pro", "snkimik31pro"], ["kimi-k3-1-pro", "snkimik31pro"]), ["kimi-k3-1-pro", "snkimik31pro"])
+  // 完全没版本线索且命中多个不同版本（flash）→ 不猜，返回空
+  assert.deepEqual(mergeKeys("flash", [], ["deepseek-v4-1-flash", "glm-5-3-flash", "qwen3-8-flash"]), [])
+  // 没版本线索但命中的键版本一致 → 照常合并
+  assert.deepEqual(mergeKeys("deepseek", ["deepseekflash"], ["deepseekflash"]), ["deepseekflash"])
 })
 
 test("groupId 只用小写字母数字点和横线", () => {

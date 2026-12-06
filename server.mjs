@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { groupByModel, groupId, matchModel } from "./lib.js"
+import { enabledModels, groupByModel, groupId, matchModel, mergeKeys, normKey, pickModel } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -32,17 +32,22 @@ function loadState() {
   try {
     const s = JSON.parse(readFileSync(STATE_FILE, "utf8"))
     return {
-      // 用户点名要维护的模型键（merge 或归一化 id），删组即从此移除
-      wanted: Array.isArray(s.wanted) ? s.wanted : [],
+      // 用户点名要维护的模型：{q 输入的模型名, name 规范名, keys 归并后的分组键, id 组 id}
+      // 删组即从此移除。早期版本存的是字符串，这里顺手迁移。
+      wanted: (Array.isArray(s.wanted) ? s.wanted : []).map((w) =>
+        typeof w === "string" ? { q: w, name: "", keys: [w], id: groupId(w) } : w
+      ).filter((w) => w && Array.isArray(w.keys) && w.keys.length),
       blacklist: s.blacklist && typeof s.blacklist === "object" ? s.blacklist : {},
       bili: s.bili && typeof s.bili === "object" ? s.bili : {},
+      llm: s.llm && typeof s.llm === "object" ? s.llm : {},
       groupDefaults: s.groupDefaults && typeof s.groupDefaults === "object" ? s.groupDefaults : {},
       lastSync: s.lastSync || null,
       lastBili: s.lastBili || null,
+      lastLlm: s.lastLlm || null,
       lastError: s.lastError || "",
     }
   } catch {
-    return { wanted: [], blacklist: {}, bili: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastError: "" }
+    return { wanted: [], blacklist: {}, bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastError: "" }
   }
 }
 
@@ -111,6 +116,158 @@ async function readGroups() {
   return Array.isArray(r.groups) ? r.groups : []
 }
 
+// ---- 策略模型（可选） -----------------------------------------------------
+//
+// 只靠名称归一化会把同一模型拆成两个键（dumate 没有 merge，id 是
+// deepseek-v41-flash；minimax 有 minimax-m4 与 minimaxm4）。配了策略模型就让它
+// 从全部候选键里挑出「同一个底层模型」的键；没配或失败就退回名称匹配。
+
+// 网关里全部候选键 → [{key, samples:[供应商 :: 模型名]}]
+function keyIndex(providers, opts) {
+  const map = new Map()
+  for (const m of enabledModels(providers, opts)) {
+    if (!map.has(m.key)) map.set(m.key, [])
+    const list = map.get(m.key)
+    const s = m.provider + " :: " + m.name
+    if (list.length < 5 && !list.includes(s)) list.push(s)
+  }
+  return [...map].map(([key, samples]) => ({ key, samples }))
+}
+
+const MERGE_RULES = `判断标准：
+1. 同一个底层模型、只是不同供应商的叫法不同（大小写、连字符、vendor 前缀、厂商缩写 sn- 等）→ 是。
+2. 版本号或日期后缀不同（如 -1017 与不带日期）→ 否。
+3. free / 免费 与付费 → 否。
+4. 尺寸或规格不同（如 35b 与 7b、omni 与普通、next 与普通）→ 否。
+5. 拿不准 → 否。`
+
+// d3 是决策模型（POST /v1/systemone），不是聊天模型：每个候选键问一个是/否，
+// 一次读入所有问题，比逐个聊天快得多，也更容易守住「拿不准就说否」。
+// 阈值 0.8 而非官方的 0.5：实测只输 "glm" 时，glm-5.4 / glm-5.2 会得到 0.59–0.66，
+// 0.5 会把三个版本并成一组。
+const D3_YES = 0.8
+
+async function askD3(base, query, index) {
+  const questions = {}
+  for (const x of index) {
+    questions[x.key] = {
+      type: "noul",
+      instructions:
+        `用户要建一个针对模型「${query}」的路由组。候选模型键是「${x.key}」，由这些供应商提供：${x.samples.join("; ")}。\n` +
+        `它和用户说的「${query}」是不是同一个底层模型？\n${MERGE_RULES}`,
+    }
+  }
+  const r = await fetch(base + "/systemone", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ state: { task: "LLM 网关模型归并" }, questions }),
+    signal: AbortSignal.timeout(60000),
+  })
+  const text = await r.text()
+  if (!r.ok) throw new Error("策略模型 " + r.status + " " + text.slice(0, 160))
+  const j = JSON.parse(text)
+  const keys = []
+  for (const [k, v] of Object.entries(j.answers || {})) {
+    if (v && !v.error && typeof v.noul === "number" && v.noul >= D3_YES) keys.push(k)
+  }
+  return { name: "", keys, model: j.model || "d3" }
+}
+
+function llmPrompt(query, index) {
+  return `你在给一个 LLM 网关做模型归并。下面是网关里已有的模型分组键，括号里是提供它的供应商和它们自己的叫法。
+
+${index.map((x) => "- " + x.key + "  (" + x.samples.join(" | ") + ")").join("\n")}
+
+用户要建的路由组针对模型：「${query}」
+
+判断上面哪些键指的是同一个底层模型（只是不同供应商叫法不同），并且和用户说的这个模型是同一个。
+
+硬规则（违反即错）：
+${MERGE_RULES}
+
+只输出一行 JSON，不要解释：
+{"name":"规范显示名","keys":["键1","键2"]}`
+}
+
+async function askChat(base, state, query, index) {
+  const l = state.llm || {}
+  const body = {
+    model: l.model || (await firstModel(base)),
+    messages: [{ role: "user", content: llmPrompt(query, index) }],
+    temperature: 0,
+    max_tokens: 1500,
+  }
+  if (l.key) body.api_key = l.key // 有些网关只认 body 里的 key，不认 Bearer
+  const headers = { "content-type": "application/json" }
+  if (l.key) headers.authorization = "Bearer " + l.key
+  const r = await fetch(base + "/chat/completions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(60000),
+  })
+  const text = await r.text()
+  if (!r.ok) throw new Error("策略模型 " + r.status + " " + text.slice(0, 160))
+  const j = JSON.parse(text)
+  const msg = (j.choices && j.choices[0] && j.choices[0].message) || {}
+  // 有的模型把答案放在 reasoning 里，content 为 null。
+  const out = pickModel(msg.content || msg.reasoning || msg.reasoning_content, index.map((x) => x.key))
+  return { ...out, model: body.model }
+}
+
+// 两种协议自动区分：GET /models 回 {data:[…]} 是 OpenAI 兼容，回 {models:[…]} 是 d3。
+async function llmKind(base) {
+  const r = await fetch(base + "/models", { signal: AbortSignal.timeout(15000) })
+  const j = await r.json()
+  return Array.isArray(j && j.models) ? "d3" : "openai"
+}
+
+async function askModel(state, query, index) {
+  const l = state.llm || {}
+  const base = String(l.url || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "")
+  if (!base) return null
+  const kind = await llmKind(base)
+  const out = kind === "d3" ? await askD3(base, query, index) : await askChat(base, state, query, index)
+  state.lastLlm = { at: Date.now(), query, kind, name: out.name, keys: out.keys, model: out.model }
+  return out
+}
+
+async function firstModel(base) {
+  const r = await fetch(base + "/models", { signal: AbortSignal.timeout(15000) })
+  const j = await r.json()
+  const id = j && j.data && j.data[0] && j.data[0].id
+  if (!id) throw new Error("策略模型没有配 model，且 " + base + "/models 里没有模型")
+  return id
+}
+
+// resolveModel: 用户输入的模型名 → 要维护的组 {q, name, keys, id}。
+// 配了策略模型就让它归并，否则（或它答不出来）退回 matchModel 的名称匹配。
+async function resolveModel(state, query, providers) {
+  const q = String(query || "").trim()
+  const index = keyIndex(providers, { blacklist: state.blacklist })
+  const l = state.llm || {}
+  // 名称匹配的键也留着：组 id 取「两边都认的键」，这样先按名称建过的组
+  // 在配好策略模型后 id 不变，不会多出一个重复组。
+  const named = matchModel(providers, q, { blacklist: state.blacklist })
+  if (l.url) {
+    try {
+      const out = await askModel(state, q, index)
+      if (out && out.keys.length) {
+        // 策略模型给了答案就以它为准（哪怕护栏把键全滤掉 → 空，让用户写清楚）；
+        // 只有它完全没答出来时才退回名称匹配。
+        const keys = mergeKeys(q, out.keys, named)
+        if (state.lastLlm) state.lastLlm.keys = keys
+        const idKey = keys.find((k) => named.includes(k)) || keys[0]
+        // 名字留空就用第一个成员的显示名（syncGroups 里处理），d3 不回名字。
+        return { q, name: out.name || "", keys, id: groupId(idKey || out.keys[0]) }
+      }
+    } catch (e) {
+      state.lastLlm = { at: Date.now(), query: q, error: String((e && e.message) || e) }
+    }
+  }
+  return { q, name: "", keys: named, id: groupId(named[0] || normKey(q)) }
+}
+
 // ---- 组维护（需求②③④） ---------------------------------------------------
 
 function defaultGroup(g, opts) {
@@ -129,16 +286,18 @@ function defaultGroup(g, opts) {
   }
 }
 
-// 只维护用户点名的模型：wanted 里的每个键，找到就建/补成员，找不到就跳过。
+// 只维护用户点名的模型：wanted 里每项，找到就建/补成员，找不到就跳过。
 async function syncGroups(state) {
   const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
   const existing = new Map(groups.map((g) => [g.id, g]))
   const added = [], updated = [], missing = []
 
-  for (const key of state.wanted) {
-    const g = groupByModel(providers, key, { blacklist: state.blacklist })
-    if (!g) { missing.push(key); continue }
+  for (const w of state.wanted) {
+    const g = groupByModel(providers, w.keys, { blacklist: state.blacklist })
+    if (!g) { missing.push(w.q || w.id); continue }
     const want = defaultGroup(g, state.groupDefaults)
+    want.id = w.id
+    if (w.name) want.name = "magpie-auto-group/" + w.name
     const have = existing.get(want.id)
     if (!have) {
       await web("/api/groups/save", { method: "POST", body: JSON.stringify(want) })
@@ -162,13 +321,12 @@ async function syncGroups(state) {
   return { added, updated, missing }
 }
 
-async function deleteGroup(state, key) {
-  const id = groupId(key)
+async function deleteGroup(state, id) {
   // 组可能已经不在（用户先在 magpie 里删了），那不是错误：仍然从维护列表移除。
   await web("/api/groups/delete", { method: "POST", body: JSON.stringify({ ids: [id] }) }).catch((e) => {
     if (!/no group/.test(String((e && e.message) || e))) throw e
   })
-  state.wanted = state.wanted.filter((k) => k !== key)
+  state.wanted = state.wanted.filter((w) => w.id !== id)
   saveState(state)
   return id
 }
@@ -276,14 +434,14 @@ async function snapshot(state) {
   const [providers, groups] = await Promise.all([readProviders(state), readGroups()])
   const opts = { blacklist: state.blacklist }
   const found = []
-  for (const key of state.wanted) {
-    const g = groupByModel(providers, key, opts)
-    const id = groupId(key)
-    const have = groups.find((x) => x.id === id)
+  for (const w of state.wanted) {
+    const g = groupByModel(providers, w.keys, opts)
+    const have = groups.find((x) => x.id === w.id)
     found.push({
-      key,
-      id,
-      name: g ? g.name : key,
+      id: w.id,
+      q: w.q || "",
+      name: g ? (w.name || g.name) : (w.name || w.q || w.id),
+      keys: w.keys,
       members: g ? g.members.map((m) => m.provider + "/" + m.model) : [],
       exists: !!have,
       groupMembers: have ? (have.members || []).length : 0,
@@ -307,9 +465,11 @@ async function snapshot(state) {
       wanted: state.wanted,
       blacklist: state.blacklist,
       bili: state.bili,
+      llm: state.llm,
       groupDefaults: state.groupDefaults,
       lastSync: state.lastSync,
       lastBili: state.lastBili,
+      lastLlm: state.lastLlm,
       lastError: state.lastError,
     },
   }
@@ -345,17 +505,22 @@ async function handle(req, res, port) {
     if (p === "/add") {
       const state = loadState()
       const providers = await readProviders(state)
-      const keys = matchModel(providers, q.get("model"), { blacklist: state.blacklist })
-      for (const k of keys) if (!state.wanted.includes(k)) state.wanted.push(k)
-      saveState(state)
-      if (keys.length) await syncGroups(state)
-      return back(res, keys.length ? "" : "没找到模型 " + (q.get("model") || ""))
+      const w = await resolveModel(state, q.get("model"), providers)
+      if (w.keys.length) {
+        state.wanted = state.wanted.filter((x) => x.id !== w.id)
+        state.wanted.push(w)
+        saveState(state)
+        await syncGroups(state)
+      } else {
+        saveState(state) // 记下 lastLlm 的失败原因
+      }
+      return back(res, w.keys.length ? "" : "没找到模型 " + (q.get("model") || "") + "（或者名字太笼统，带上版本号再试）")
     }
     if (p === "/remove") {
       const state = loadState()
-      const key = String(q.get("key") || "")
-      if (q.get("yes") !== "1") return send(res, 200, confirmHTML(key, q), "text/html; charset=utf-8")
-      await deleteGroup(state, key)
+      const id = String(q.get("id") || "")
+      if (q.get("yes") !== "1") return send(res, 200, confirmHTML(id, q), "text/html; charset=utf-8")
+      await deleteGroup(state, id)
       return back(res)
     }
     if (p === "/sync") {
@@ -379,6 +544,16 @@ async function handle(req, res, port) {
         upstream: String(q.get("upstream") || "").trim(),
         everySeconds: Math.max(30, Number(q.get("every")) || 300),
         on: q.get("on") === "1",
+      }
+      saveState(state)
+      return back(res)
+    }
+    if (p === "/llm") {
+      const state = loadState()
+      state.llm = {
+        url: String(q.get("url") || "").trim(),
+        model: String(q.get("model") || "").trim(),
+        key: String(q.get("key") || "").trim(),
       }
       saveState(state)
       return back(res)
@@ -409,7 +584,7 @@ async function handle(req, res, port) {
 }
 
 // 沙盒 frame 没有 allow-modals，confirm() 直接返回 false，只能自己画确认页。
-function confirmHTML(key, q) {
+function confirmHTML(id, q) {
   const zh = String(q.get("lang") || "zh").startsWith("zh")
   const t = (a, b) => (zh ? a : b)
   return `<!doctype html><html lang="${zh ? "zh" : "en"}"><head><meta charset="utf-8">
@@ -417,9 +592,9 @@ function confirmHTML(key, q) {
 <style>body{margin:0;padding:1.2em;font:14px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif;color-scheme:light dark}
 a{display:inline-block;margin-right:.6em;padding:.25em .8em;border:1px solid currentColor;border-radius:6px;text-decoration:none;color:inherit}
 a.pri{background:#2563eb;border-color:#2563eb;color:#fff}a.danger{color:#b91c1c}</style></head>
-<body><p>${t("删除路由组", "Delete routing group")} <code>${esc(groupId(key))}</code>？<br>
+<body><p>${t("删除路由组", "Delete routing group")} <code>${esc(id)}</code>？<br>
 <span style="opacity:.7">${t("删除后不再自动维护它。", "It will no longer be maintained automatically.")}</span></p>
-<p><a class="danger" href="remove?key=${encodeURIComponent(key)}&yes=1">${t("删除", "delete")}</a><a href="./">${t("取消", "cancel")}</a></p>
+<p><a class="danger" href="remove?id=${encodeURIComponent(id)}&yes=1">${t("删除", "delete")}</a><a href="./">${t("取消", "cancel")}</a></p>
 </body></html>`
 }
 
@@ -458,8 +633,10 @@ function pageHTML(d, q) {
   const t = (a, b) => (zh ? a : b)
   const theme = q.get("theme") === "dark" ? "dark" : q.get("theme") === "light" ? "light" : ""
   const b = d.state.bili || {}
+  const l = d.state.llm || {}
   const s = d.state.lastSync
   const lb = d.state.lastBili
+  const ll = d.state.lastLlm
 
   const providerRows = d.providers.map((p) =>
     `<tr><td><a class="act${p.blocked ? "" : " on"}" href="blacklist?provider=${encodeURIComponent(p.id)}&on=${p.blocked ? 0 : 1}">${p.blocked ? t("加入", "join") : t("排除", "exclude")}</a></td>` +
@@ -469,11 +646,13 @@ function pageHTML(d, q) {
 
   const foundRows = d.found.length
     ? d.found.map((f) =>
-      `<tr><td>${esc(f.name)}<div class="mut sm"><code>${esc(f.id)}</code></div></td>` +
+      `<tr><td>${esc(f.name)}<div class="mut sm"><code>${esc(f.id)}</code></div>` +
+      (f.keys.length > 1 ? `<div class="mut sm">${t("归并 ", "merged ")}${f.keys.map((k) => `<code>${esc(k)}</code>`).join(" + ")}</div>` : "") +
+      `</td>` +
       `<td>${f.members.length ? f.members.map((m) => `<code class="blk">${esc(m)}</code>`).join("") : `<span class="mut">${t("当前没有 2 个以上已启用供应商提供它", "no longer offered by 2+ enabled providers")}</span>`}</td>` +
       `<td>${f.exists ? `<span class="pill ok">${t("已建", "built")}</span> <span class="mut sm">${f.groupMembers} ${t("成员", "members")}</span>` : `<span class="pill warn">${t("待建", "pending")}</span>`}</td>` +
       `<td class="right"><a class="act" href="open">${t("打开 magpie", "open magpie")}</a> ` +
-      `<a class="act danger" href="remove?key=${encodeURIComponent(f.key)}">${t("删除", "delete")}</a></td></tr>`
+      `<a class="act danger" href="remove?id=${encodeURIComponent(f.id)}">${t("删除", "delete")}</a></td></tr>`
     ).join("")
     : `<tr><td colspan="4" class="mut">${t("还没有维护任何模型。在上面输入模型名添加。", "Nothing maintained yet. Add a model name above.")}</td></tr>`
 
@@ -539,6 +718,19 @@ ${err ? `<div class="card"><div class="err">${esc(err)}</div></div>` : ""}
 </div>
 
 <div class="card">
+  <h2>${t("策略模型（可选）", "Strategy model (optional)")}</h2>
+  <p class="mut sm" style="margin:0 0 .6em">${t("配了之后，「按模型名建组」先让这个模型从网关里所有候选模型键中挑出同一个底层模型（不同供应商叫法不同也能归并）；没配或它答不出来，就退回名称匹配。", "When set, adding a model first asks this model which of the gateway's candidate keys are the same underlying model (different vendor names get merged). Unset or unanswered, it falls back to name matching.")}</p>
+  <p class="mut sm" style="margin:0 0 .6em">${t("支持两种：OpenAI 兼容的 /v1（如 http://192.168.1.115:4102/v1，可填模型名与密钥），以及 d3 决策模型（如 http://192.168.1.115:4101，走 /v1/systemone，不用填模型名）。", "Two kinds: an OpenAI-compatible /v1 (e.g. http://192.168.1.115:4102/v1, model and key optional), or a d3 decision model (e.g. http://192.168.1.115:4101, uses /v1/systemone, no model needed).")}</p>
+  <div class="row">
+    <input type="text" id="lurl" value="${esc(l.url || "")}" placeholder="http://192.168.1.115:4101">
+    <input type="text" id="lmodel" value="${esc(l.model || "")}" placeholder="${t("模型名（d3 不用填）", "model (d3 needs none)")}" style="min-width:13em">
+    <input type="password" id="lkey" value="${esc(l.key || "")}" placeholder="${t("密钥（可选）", "key (optional)")}" style="min-width:10em">
+    <button class="act pri" id="lsave">${t("保存", "save")}</button>
+  </div>
+  <p class="mut sm" style="margin:.6em 0 0">${ll ? (ll.error ? t("上次调用失败：", "last call failed: ") + esc(ll.error) : t("上次 ", "last ") + new Date(ll.at).toLocaleString() + ` · ${esc(ll.kind || "")} ${esc(ll.model || "")} · ${esc(ll.query || "")} → ${ll.keys && ll.keys.length ? ll.keys.map(esc).join(" + ") : t("没归并出结果，已退回名称匹配", "no merge, fell back to name matching")}`) : t("还没调用过", "never called")}</p>
+</div>
+
+<div class="card">
   <h2>${t("维护中的自动组", "Maintained groups")}</h2>
   <table>
     <thead><tr><th>${t("模型 / 组 id", "model / group id")}</th><th>${t("成员", "members")}</th><th>${t("状态", "status")}</th><th></th></tr></thead>
@@ -601,6 +793,15 @@ if (bsave) bsave.onclick = () => {
     on: document.getElementById("bon").checked ? "1" : "0",
   })
   go("bili?" + p.toString())
+}
+const lsave = document.getElementById("lsave")
+if (lsave) lsave.onclick = () => {
+  const p = new URLSearchParams({
+    url: document.getElementById("lurl").value.trim(),
+    model: document.getElementById("lmodel").value.trim(),
+    key: document.getElementById("lkey").value.trim(),
+  })
+  go("llm?" + p.toString())
 }
 </script>
 </body>
