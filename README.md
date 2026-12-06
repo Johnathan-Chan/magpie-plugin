@@ -63,9 +63,9 @@ MiniMax M4 | minimax-m4
 
 定时同步时，网关里出现的新键也只问策略模型（已判否的键记在 `rejected` 里，不重复问；没有新键时零调用）。
 
-**3. 供应商黑名单**
+**3. 按组排除供应商**
 
-被排除的供应商不会被自动加进任何组，但供应商本身不关闭。
+每个自动组里都有「排除供应商」下拉：这个模型在不同供应商里要排查掉的不一样，所以排除是**按组**配的。被排除的供应商会从该组的成员里拿掉，也不会被自动加回去，但供应商本身不关闭；点「恢复」即可重新加回来。
 
 **4. bili 同步**
 
@@ -95,7 +95,7 @@ node index.mjs       # 直接起服务（排障用）
 | 文件 | 作用 |
 | --- | --- |
 | `index.mjs` | magpie 的入口，`server(input, options)` 起 service |
-| `server.mjs` | service：组维护、黑名单、bili 同步、配置页 HTML |
+| `server.mjs` | service：组维护、按组排除、bili 同步、配置页 HTML |
 | `lib.js` | 模型匹配/分组/额度分档，middleware 与 service 共用 |
 | `unlimited.middleware.js` | 导出 `strategies.unlimited` |
 | `page/index.html` | 带路页，跳到 service 的 UI |

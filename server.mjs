@@ -719,7 +719,7 @@ function pageHTML(d, q) {
   const lm = d.state.lastLlm
   const lg = d.state.lastMerge
   const lc = d.state.llm || {}
-  const codes = (list) => (list || []).map((k) => `<code>${esc(k)}</code>`).join(" ")
+  const codes = (list) => (list || []).map((k) => `<code class="k">${esc(k)}</code>`).join(" ")
   const when = (ms) => new Date(ms).toLocaleString()
 
   const llmNote = !lm
@@ -794,6 +794,7 @@ input[type=text]{min-width:0}
 .grid3{display:grid;grid-template-columns:1.4fr 1fr 1fr auto;gap:.6em;align-items:end}
 @media (max-width:640px){.grid3{grid-template-columns:1fr}}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+code.k{display:inline-block;background:var(--sunk);border:1px solid var(--bd);border-radius:4px;padding:0 .3em;margin:.1em .12em}
 .mut{color:var(--mut)}
 .sm{font-size:12px}
 .bad{color:var(--err);font-size:12px}
