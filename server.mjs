@@ -366,7 +366,8 @@ async function syncGroups(state) {
     if (!g) { missing.push(w.q || w.id); continue }
     const want = defaultGroup(g, state.groupDefaults)
     want.id = w.id
-    if (w.name) want.name = "magpie-auto-group/" + w.name
+    // 组名用用户写的第一个叫法：组里有 1017 和非 1017 时，取成员名会误导。
+    want.name = "magpie-auto-group/" + (w.name || (w.aliases && w.aliases[0]) || g.name)
     const have = existing.get(want.id)
     if (!have) {
       await web("/api/groups/save", { method: "POST", body: JSON.stringify(want) })
@@ -529,7 +530,7 @@ async function snapshot(state) {
       id: w.id,
       q: w.q || "",
       aliases: w.aliases || splitAliases(w.q),
-      name: g ? (w.name || g.name) : (w.name || w.q || w.id),
+      name: "magpie-auto-group/" + (w.name || (w.aliases && w.aliases[0]) || w.q || w.id),
       keys,
       members: g ? g.members.map((m) => m.provider + "/" + m.model) : [],
       exists: !!have,
