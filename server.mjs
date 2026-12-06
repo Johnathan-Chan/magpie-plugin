@@ -295,8 +295,9 @@ async function resolveWanted(state, query, providers) {
         // 用户没写版本号而它混了多个版本（"glm" → 5.4 + 5.3）：不建混版本的组。
         keys = sameVersion(aliases, merged) ? merged : []
         name = out.name || ""
-        if (state.lastLlm) state.lastLlm.keys = keys
       }
+      // 页面显示的是最终进组的键，而不是策略模型单方面答的那部分。
+      if (state.lastLlm) state.lastLlm.keys = keys
     } catch (e) {
       state.lastLlm = { at: Date.now(), query: aliases.join(" | "), error: String((e && e.message) || e) }
     }
