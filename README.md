@@ -10,7 +10,7 @@ magpie 的插件应用：一个「无限火力」路由策略 + 按模型名自�
 magpie plugin add github:Johnathan-Chan/magpie-plugin
 ```
 
-装好后插件页出现「自动路由组 / Auto Group」。页面里的「打开 magpie」跳到 3430 的路由组页。
+装好后插件页出现「自动路由组 / Auto Group」。
 
 ## 它做什么
 
@@ -36,6 +36,7 @@ magpie plugin add github:Johnathan-Chan/magpie-plugin
 - 默认 `routing = magpie-auto-group/unlimited`、`affinity = session`、`firstToken = 60`、`context = 0`（取最大成员）、`sink = true`、`unlists = true`；
 - 之后新增的供应商自动追加进同一个组（已有成员和用户改过的字段都不动）；
 - 删除组即从维护列表移除，之后不再自动重建。
+- 每个组可点「更新」原地改模型名（`|` 多叫法）：只按新名单重算该组成员，**组 id、名称、路由规则都不动**，已经配好这个组的客户端无需改配置；此后的新供应商仍按原来的只追加规则进入。
 
 成员匹配优先用 magpie 的 `merge`（同款模型的合并键），没有 `merge` 时退回模型 id 归一化（去掉 vendor 前缀、标点、大小写）。
 

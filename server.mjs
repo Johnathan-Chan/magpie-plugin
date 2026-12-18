@@ -46,13 +46,14 @@ function loadState() {
       llm: s.llm && typeof s.llm === "object" ? s.llm : {},
       groupDefaults: s.groupDefaults && typeof s.groupDefaults === "object" ? s.groupDefaults : {},
       lastSync: s.lastSync || null,
+      lastEdit: s.lastEdit || null,
       lastBili: s.lastBili || null,
       lastLlm: s.lastLlm || null,
       lastMerge: s.lastMerge || null,
       lastError: s.lastError || "",
     }
   } catch {
-    return { wanted: [], bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastBili: null, lastLlm: null, lastMerge: null, lastError: "" }
+    return { wanted: [], bili: {}, llm: {}, groupDefaults: {}, lastSync: null, lastEdit: null, lastBili: null, lastLlm: null, lastMerge: null, lastError: "" }
   }
 }
 
@@ -82,22 +83,6 @@ function webBase() {
 
 function gatewayBase() {
   return "http://" + loopback(process.env.MAGPIE_ADDR)
-}
-
-// 页面上「打开 magpie」要的是浏览器能到的地址：MAGPIE_PUBLIC_URL 是网关口，
-// web UI 在 3430。
-function publicWeb() {
-  const pub = process.env.MAGPIE_PUBLIC_URL || ""
-  if (!pub) return ""
-  try {
-    const u = new URL(pub)
-    u.port = WEB_PORT
-    u.pathname = "/"
-    u.search = ""
-    return u.origin
-  } catch {
-    return ""
-  }
 }
 
 async function web(pathname, init) {
@@ -377,18 +362,38 @@ async function syncGroups(state) {
     // 后续新增的供应商自动追加；已有成员（含 :high 之类的档位后缀）原样保留，
     // 但被这个组排除的供应商要从成员里拿掉 —— 否则「排除」对已建的组没有作用。
     const excluded = (m) => (w.exclude || {})[String(m).split("/")[0]] === true
-    const haveMembers = new Set((have.members || []).map((m) => String(m).replace(/:[a-z]+$/, "")))
-    const keep = (have.members || []).filter((m) => !excluded(m))
-    const add = want.members.filter((m) => !haveMembers.has(m))
+    const baseOf = (m) => String(m).replace(/:[a-z]+$/, "")
+    const haveByBase = new Map((have.members || []).map((m) => [baseOf(m), m]))
+    const haveMembers = new Set(haveByBase.keys())
+    let members
+    if (w.replace) {
+      // 改模型名单：按新名单重算，但原有成员保持原来的顺序（少动），新命中的排在后面；
+      // 已排除的供应商仍在原成员上过滤掉，成员上已有的 :档位 后缀也保留。
+      const wanted = new Set(want.members)
+      const old = (have.members || []).filter((m) => !excluded(m) && wanted.has(baseOf(m)))
+      const oldBases = new Set(old.map(baseOf))
+      members = [...old, ...want.members.filter((m) => !oldBases.has(m))]
+    } else {
+      // 平时只追加、不删：已有成员原样保留，再补新命中的、扣掉被这个组排除的。
+      const keep = (have.members || []).filter((m) => !excluded(m))
+      const add = want.members.filter((m) => !haveMembers.has(m))
+      members = [...keep, ...add]
+    }
     // 用户在 magpie 里改过的名字保留；只有自动生成的名字才跟着叫法更新。
     if (have.name && !String(have.name).startsWith("magpie-auto-group/")) want.name = have.name
     const renamed = !!have.name && have.name !== want.name
-    if (add.length || renamed || keep.length !== (have.members || []).length) {
+    const sameMembers = members.length === (have.members || []).length && members.every((m, i) => m === have.members[i])
+    if (!sameMembers || renamed) {
       await web("/api/groups/save", {
         method: "POST",
-        body: JSON.stringify({ ...want, name: want.name, members: [...keep, ...add] }),
+        body: JSON.stringify({ ...want, name: want.name, members }),
       })
-      updated.push({ id: want.id, added: add, removed: (have.members || []).length - keep.length })
+      const before = new Set(have.members || [])
+      updated.push({
+        id: want.id,
+        added: members.filter((m) => !before.has(m)).length,
+        removed: (have.members || []).filter((m) => !members.includes(m)).length,
+      })
     }
   }
 
@@ -554,6 +559,7 @@ async function snapshot(state) {
       bili: state.bili,
       groupDefaults: state.groupDefaults,
       lastSync: state.lastSync,
+      lastEdit: state.lastEdit,
       lastBili: state.lastBili,
       llm: state.llm,
       lastLlm: state.lastLlm,
@@ -571,7 +577,7 @@ async function safeSnapshot(state) {
     return {
       version: VERSION,
       routing: ROUTING,
-      web: publicWeb(),
+      web: webBase(),
       gateway: gatewayBase(),
       providers: [],
       found: [],
@@ -613,6 +619,47 @@ async function handle(req, res, port) {
         res,
         "没找到模型 " + (q.get("model") || "") + (near.length ? "。网关里相近的有：" + near.join("、") + "（用 | 把要的写上）" : "，网关里没有相近的键")
       )
+    }
+    if (p === "/edit") {
+      const state = loadState()
+      const id = String(q.get("group") || "")
+      const w = state.wanted.find((x) => x.id === id)
+      if (!w) return back(res, "no group " + id)
+      const text = String(q.get("model") || "").trim()
+      if (!text) return back(res, "模型名不能为空")
+      const providers = await readProviders(state)
+      const next = await resolveWanted(state, text, providers)
+      if (!next.keys.length) {
+        const near = nearMiss(providers, next.aliases[0] || "", {}).slice(0, 8)
+        return back(
+          res,
+          "没找到模型 " + text + (near.length ? "。网关里相近的有：" + near.join("、") + "（用 | 把要的写上）" : "，网关里没有相近的键")
+        )
+      }
+      // 新名单至少要能凑出 2 个可用供应商，否则更新会把组掏空。
+      const g = groupByModel(providers, next.keys, { blacklist: w.exclude || {} })
+      if (!g) return back(res, "新模型名单 " + text + " 命中的可用供应商不足 2 个，没有更新")
+      // 组 id、路由规则和排除名单都不动；先冻结现有的显示名，改叫法时组名不被带着变。
+      const groups = await readGroups()
+      const have = groups.find((x) => x.id === id)
+      if (have && have.name) {
+        const pfx = "magpie-auto-group/"
+        w.name = String(have.name).startsWith(pfx) ? String(have.name).slice(pfx.length) : String(have.name)
+      }
+      w.q = next.q
+      w.aliases = next.aliases
+      w.keys = next.keys
+      w.rejected = next.rejected
+      w.replace = true // 这次按新名单重算成员，之后仍按老规则只追加
+      saveState(state)
+      try {
+        const r = await syncGroups(state)
+        state.lastEdit = { at: Date.now(), id, model: text, updated: r.updated.length }
+      } finally {
+        w.replace = false
+        saveState(state)
+      }
+      return back(res)
     }
     if (p === "/remove") {
       const state = loadState()
@@ -658,12 +705,6 @@ async function handle(req, res, port) {
       }
       saveState(state)
       return back(res)
-    }
-    if (p === "/open") {
-      // 需求④：跳到 magpie 的路由组页面。web UI 要 ?k=，key 只在服务端拼。
-      const base = publicWeb() || webBase()
-      res.writeHead(303, { location: base + "/?k=" + encodeURIComponent(WEB_KEY) + "&view=groups", "cache-control": "no-store" })
-      return res.end()
     }
     if (p === "/bili/sync") {
       const state = loadState()
@@ -756,7 +797,7 @@ function pageHTML(d, q) {
       ${excluded.length ? `<span class="pill warn">${t("排除 " + excluded.length, excluded.length + " excluded")}</span>` : ""}
     </div>
     <div class="gactions">
-      <a class="act" href="open" data-busy="${t("正在打开 magpie…", "opening magpie…")}">${t("打开 magpie", "open magpie")}</a>
+      <button class="act" data-edit="${esc(f.id)}" data-name="${esc(f.name)}" data-model="${esc((f.aliases || []).join(" | ") || f.q || "")}">${t("更新", "update")}</button>
       <button class="act danger" data-del="${esc(f.id)}" data-name="${esc(f.name)}">${t("删除", "delete")}</button>
     </div>
   </div>
@@ -856,6 +897,7 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
 .dlg h3{margin:0 0 .4em;font-size:14px}
 .dlg p{margin:0 0 1em;font-size:12.5px;color:var(--mut);word-break:break-all}
 .dlg .row{justify-content:flex-end}
+.dlg input{margin:.1em 0 .9em}
 </style>
 </head>
 <body>
@@ -921,7 +963,6 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
   <summary style="font-weight:600;font-size:13px;color:var(--fg)">${t("关于策略", "About the strategy")}</summary>
   <dl style="margin-top:.7em">
     <dt>${t("策略", "strategy")}</dt><dd><code>${esc(d.routing)}</code> — ${t("无限火力：免费额度快到期 → 免费额度 → 5 小时用量快到期 → 5 小时用量 → 永久额度", "unlimited: expiring free quota → free quota → expiring 5h window → 5h window → permanent")}</dd>
-    <dt>magpie</dt><dd><code>${esc(d.web)}</code></dd>
     <dt>gateway</dt><dd><code>${esc(d.gateway)}</code></dd>
   </dl>
   <p class="mut sm" style="margin:.7em 0 0">${t("策略跑在 magpie 的 moejs 里，只拿得到每个 seat 的 key / used / soon / pace / tokens / resting，没有免费额度与窗口类型字段，所以按 soon（各窗口重置点）近似分档：≤6h 视为 5 小时窗，≤24h 视为免费额度快到期。", "The strategy runs inside magpie's moejs and only sees each seat's key / used / soon / pace / tokens / resting — no free-quota or window-type field. Tiers are approximated from soon (each window's reset): ≤6h is the 5h window, ≤24h is expiring free quota.")}</p>
@@ -936,6 +977,16 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
     <p id="delname"></p>
     <p class="sm">${t("删除后不再自动维护它。", "It will no longer be maintained automatically.")}</p>
     <div class="row"><button class="act" id="delno">${t("取消", "cancel")}</button><button class="act danger" id="delyes">${t("删除", "delete")}</button></div>
+  </div>
+</dialog>
+
+<dialog id="edit">
+  <div class="dlg">
+    <h3>${t("更新模型名单", "Update model names")}</h3>
+    <p id="editname"></p>
+    <p class="sm">${t("改这里只重算这个组的路由成员；组 id、名称和已有规则都不动。多个叫法用 | 分开。", "Only this group's members are recomputed; its id, name and existing rules stay unchanged. Separate names with |.")}</p>
+    <input type="text" id="editmodel" placeholder="${t("模型名，多个用 | 分开", "model names, separated by |")}" autocomplete="off">
+    <div class="row"><button class="act" id="editno">${t("取消", "cancel")}</button><button class="act pri" id="edityes">${t("更新", "update")}</button></div>
   </div>
 </dialog>
 
@@ -1000,6 +1051,24 @@ document.getElementById("delno").onclick = () => dlg.close()
 document.getElementById("delyes").onclick = () => {
   dlg.close()
   go("remove?id=" + encodeURIComponent(pending) + "&yes=1", "正在删除…")
+}
+// 更新：原地弹窗改模型名单，只重算成员，不动组 id / 名称 / 规则。
+const edlg = document.getElementById("edit")
+let epending = ""
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-edit]")
+  if (!b) return
+  epending = b.getAttribute("data-edit")
+  document.getElementById("editname").textContent = b.getAttribute("data-name") || epending
+  document.getElementById("editmodel").value = b.getAttribute("data-model") || ""
+  if (edlg.showModal) edlg.showModal()
+})
+document.getElementById("editno").onclick = () => edlg.close()
+document.getElementById("edityes").onclick = () => {
+  const v = document.getElementById("editmodel").value.trim()
+  if (!v) { document.getElementById("editmodel").focus(); return }
+  edlg.close()
+  go("edit?group=" + encodeURIComponent(epending) + "&model=" + encodeURIComponent(v), "正在更新模型名单，策略模型判断中…")
 }
 </script>
 </body>
