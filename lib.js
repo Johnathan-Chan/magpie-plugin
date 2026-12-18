@@ -142,6 +142,39 @@ export function aliasKeys(providers, aliases, opts) {
   return out
 }
 
+// staleMembers: 从已有的组成员里挑出供应商已经不再提供的成员。
+// magpie 的 /api/groups memberInfo 对不可用成员只有 ready:false、没有原因字段，
+// /api/providers 的模型项也没有「已下架」标记 —— 只能这样判：
+//   - 供应商不在了 → 废弃；
+//   - 供应商关着或没就绪（off/ready:false）→ 只是暂时拿不到，保留；
+//   - 供应商的 models 里没有这个模型 id → 厂商已下架（loomy 那类，magpie 把它挪进了
+//     providers.json 的 delisted，但 API 不返回）；
+//   - 模型在列表里但 on === false → 供应商没启用它（没勾选/被禁用），magpie 解析
+//     不到它，组里的 memberInfo.ready 就是 false。
+// 返回被判定为废弃的成员（原样，含 :档位 后缀）。
+export function staleMembers(members, providers) {
+  const byId = new Map((providers || []).map((p) => [p.id, p]))
+  const out = []
+  for (const m of members || []) {
+    const ref = String(m).replace(/:[a-z]+$/, "")
+    const cut = ref.indexOf("/")
+    if (cut < 0) continue
+    const pid = ref.slice(0, cut)
+    const mid = ref.slice(cut + 1)
+    const p = byId.get(pid)
+    if (!p) {
+      out.push(m)
+      continue
+    }
+    if (p.off === true || p.ready === false) continue
+    // 模型列表为空或拉取报错时判断不了，宁可不删。
+    if (p.listError || !Array.isArray(p.models) || p.models.length === 0) continue
+    const model = p.models.find((x) => x && x.id === mid)
+    if (!model || model.on === false) out.push(m)
+  }
+  return out
+}
+
 // pickModel: 从策略模型的回复里取出它判定为同一模型的键。
 // 回复可能是纯 JSON，也可能带前后文（有的模型把答案放在 reasoning 里），
 // 所以按字段名找，再把不认识的键丢掉。

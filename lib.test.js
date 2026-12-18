@@ -1,7 +1,7 @@
 // 自检：node --test（不依赖 magpie，也不需要网络）。
 import test from "node:test"
 import assert from "node:assert/strict"
-import { aliasKeys, applyMerge, sameVersion, groupByModel, groupId, matchModel, modelKey, normKey, orderSeats, pickModel, quotaTier, splitAliases } from "./lib.js"
+import { aliasKeys, applyMerge, sameVersion, groupByModel, groupId, matchModel, modelKey, normKey, orderSeats, pickModel, quotaTier, splitAliases, staleMembers } from "./lib.js"
 
 const providers = [
   { id: "workbuddy", name: "WorkBuddy", models: [{ id: "deepseek-v4.1-flash", merge: "deepseek-v4-1-flash", context: 1000000 }] },
@@ -123,4 +123,31 @@ test("sameVersion 只挡「用户没写版本号却混了多个版本」", () =>
   assert.equal(sameVersion(["glm"], ["glm-5-4", "glm-5-3-flash"]), false)
   assert.equal(sameVersion(["GLM 5.3 flash"], ["glm-5-4", "glm-5-3-flash"]), true)
   assert.equal(sameVersion(["Deepseek v4.1 flash"], ["deepseek-v4-1-flash", "deepseek-v4-1-flash-1017"]), true)
+})
+
+test("staleMembers 去掉供应商不再提供的成员，保留关着/没就绪的供应商", () => {
+  const p = [
+    { id: "workbuddy", ready: true, models: [{ id: "deepseek-v4.1-flash", on: true }] },
+    { id: "loomy", ready: true, models: [{ id: "deepseek-v4.1-flash-1214", on: true }] }, // 厂商已下架旧模型
+    { id: "raccoon", ready: true, models: [{ id: "sn-deepseek-v4-1-flash-1017", on: false }, { id: "sn-deepseek-v4-1-flash-1214", on: true }] },
+    { id: "offprov", ready: true, off: true, models: [] },
+    { id: "empty", ready: true, models: [] }, // 模型列表空，判断不了
+    { id: "broken", ready: true, listError: "401", models: [] },
+  ]
+  const members = [
+    "workbuddy/deepseek-v4.1-flash:high",
+    "loomy/DeepSeek-V4.1-Flash",
+    "loomy/deepseek-v4.1-flash-1214",
+    "raccoon/sn-deepseek-v4-1-flash-1017",
+    "raccoon/sn-deepseek-v4-1-flash-1214",
+    "offprov/anything",
+    "empty/anything",
+    "broken/anything",
+    "gone/anything",
+  ]
+  assert.deepEqual(staleMembers(members, p), [
+    "loomy/DeepSeek-V4.1-Flash",
+    "raccoon/sn-deepseek-v4-1-flash-1017",
+    "gone/anything",
+  ])
 })

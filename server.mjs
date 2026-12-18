@@ -12,7 +12,7 @@ import { createServer } from "node:http"
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
-import { aliasKeys, applyMerge, enabledModels, groupByModel, groupId, modelKey, nearMiss, pickModel, sameVersion, splitAliases } from "./lib.js"
+import { aliasKeys, applyMerge, enabledModels, groupByModel, groupId, modelKey, nearMiss, pickModel, sameVersion, splitAliases, staleMembers } from "./lib.js"
 
 const VERSION = "0.1.0"
 const PLUGIN = "magpie-auto-group"
@@ -360,8 +360,10 @@ async function syncGroups(state) {
       continue
     }
     // 后续新增的供应商自动追加；已有成员（含 :high 之类的档位后缀）原样保留，
-    // 但被这个组排除的供应商要从成员里拿掉 —— 否则「排除」对已建的组没有作用。
+    // 但被这个组排除的供应商、以及供应商已经不再提供的废弃模型要从成员里拿掉。
     const excluded = (m) => (w.exclude || {})[String(m).split("/")[0]] === true
+    const stale = new Set(staleMembers(have.members || [], providers))
+    const drop = (m) => excluded(m) || stale.has(m)
     const baseOf = (m) => String(m).replace(/:[a-z]+$/, "")
     const haveByBase = new Map((have.members || []).map((m) => [baseOf(m), m]))
     const haveMembers = new Set(haveByBase.keys())
@@ -370,12 +372,12 @@ async function syncGroups(state) {
       // 改模型名单：按新名单重算，但原有成员保持原来的顺序（少动），新命中的排在后面；
       // 已排除的供应商仍在原成员上过滤掉，成员上已有的 :档位 后缀也保留。
       const wanted = new Set(want.members)
-      const old = (have.members || []).filter((m) => !excluded(m) && wanted.has(baseOf(m)))
+      const old = (have.members || []).filter((m) => !drop(m) && wanted.has(baseOf(m)))
       const oldBases = new Set(old.map(baseOf))
       members = [...old, ...want.members.filter((m) => !oldBases.has(m))]
     } else {
-      // 平时只追加、不删：已有成员原样保留，再补新命中的、扣掉被这个组排除的。
-      const keep = (have.members || []).filter((m) => !excluded(m))
+      // 平时只追加、不删：已有成员原样保留，再补新命中的、扣掉被这个组排除的和已废弃的。
+      const keep = (have.members || []).filter((m) => !drop(m))
       const add = want.members.filter((m) => !haveMembers.has(m))
       members = [...keep, ...add]
     }
@@ -393,11 +395,13 @@ async function syncGroups(state) {
         id: want.id,
         added: members.filter((m) => !before.has(m)).length,
         removed: (have.members || []).filter((m) => !members.includes(m)).length,
+        stale: (have.members || []).filter((m) => stale.has(m)),
       })
     }
   }
 
-  state.lastSync = { at: Date.now(), wanted: state.wanted.length, added: added.length, updated: updated.length, missing }
+  const pruned = updated.flatMap((u) => u.stale || [])
+  state.lastSync = { at: Date.now(), wanted: state.wanted.length, added: added.length, updated: updated.length, missing, pruned }
   saveState(state)
   return { added, updated, missing }
 }
@@ -927,7 +931,7 @@ ${err ? `<div class="card"><div class="bad">${esc(err)}</div></div>` : ""}
   <div class="stack">${groupCards}</div>
   <div class="foot">
     <a class="act" href="sync" data-busy="${t("正在同步组，可能还要问策略模型…", "syncing groups, may ask the strategy model…")}">${t("立即同步", "sync now")}</a>
-    <span class="mut sm">${s ? t("上次 " + when(s.at) + " · 新增 " + s.added + " · 追加 " + s.updated + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), "last " + when(s.at) + " · added " + s.added + " · updated " + s.updated + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
+    <span class="mut sm">${s ? t("上次 " + when(s.at) + " · 新增 " + s.added + " · 追加 " + s.updated + (s.pruned && s.pruned.length ? " · 清掉废弃 " + s.pruned.length : "") + (s.missing && s.missing.length ? " · 暂不可用 " + s.missing.length : ""), "last " + when(s.at) + " · added " + s.added + " · updated " + s.updated + (s.pruned && s.pruned.length ? " · pruned " + s.pruned.length : "") + (s.missing && s.missing.length ? " · unavailable " + s.missing.length : "")) : t("还没同步过", "never synced")}</span>
   </div>
 </section>
 

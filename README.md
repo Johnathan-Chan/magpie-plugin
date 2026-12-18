@@ -35,6 +35,7 @@ magpie plugin add github:Johnathan-Chan/magpie-plugin
 - 组 id 是 `magpie-auto-group-<slug>`（magpie 的组 id 只允许小写字母数字点和横线）；
 - 默认 `routing = magpie-auto-group/unlimited`、`affinity = session`、`firstToken = 60`、`context = 0`（取最大成员）、`sink = true`、`unlists = true`；
 - 之后新增的供应商自动追加进同一个组（已有成员和用户改过的字段都不动）；
+- 同步时会把供应商已经不再提供的成员从组里拿掉：供应商还在但模型 id 已不在它的模型列表里，或模型在但已被关掉（`on: false`，magpie 解析不到它）。供应商整个关着/没就绪、或模型列表为空时不删，避免误删；
 - 删除组即从维护列表移除，之后不再自动重建。
 - 每个组可点「更新」原地改模型名（`|` 多叫法）：只按新名单重算该组成员，**组 id、名称、路由规则都不动**，已经配好这个组的客户端无需改配置；此后的新供应商仍按原来的只追加规则进入。
 
